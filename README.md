@@ -50,7 +50,7 @@ seulement pour l'instant.
 
 - **Données personnelles** : la base est copiée avec les clients, adresses,
   e-mails, mots de passe et messages réécrits ou retirés *sur le serveur du
-  site*, par le module Berlioz (1.3.0 ou plus), avant l'envoi. La base
+  site*, par le module Berlioz (1.3.1 ou plus), avant l'envoi. La base
   d'origine ne quitte pas ce serveur. Limite : une donnée qu'un module tiers
   range dans une colonne au nom sans rapport n'est pas reconnue.
 - La boutique répond sur `127.0.0.1` seulement (`--port` pour changer de

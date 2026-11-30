@@ -393,6 +393,11 @@ def _checkout_local(client: Api, site: dict, target: str, port: int,
         raise CliError(copy.get("message") or "La copie du site n'a pas abouti.")
     if copy.get("storage") == "own":
         say("La copie est dans votre bucket : elle ne passe pas par Berlioz.")
+    emptied = (copy.get("db") or {}).get("emptied_tables") or []
+    if emptied:
+        say(f"{len(emptied)} table(s) de modules tiers arrivent vides : elles "
+            "contenaient des données de clients que la réécriture ne sait pas "
+            f"lire ({', '.join(emptied[:5])}{'…' if len(emptied) > 5 else ''}).")
     copy = client.get(f"/sites/{site_id}/copy", host=local.host_of(port))
     setup = copy["local"]
 
