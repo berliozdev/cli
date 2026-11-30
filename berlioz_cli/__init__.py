@@ -1,0 +1,3 @@
+"""Commande `berlioz` : développer sur la préproduction d'un site (PrestaShop ou WordPress), puis déployer."""
+
+__version__ = "0.9.0"
