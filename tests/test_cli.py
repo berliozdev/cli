@@ -640,7 +640,7 @@ def test_init_cree_la_boutique_puis_telecharge(tmp_path, monkeypatch, capsys):
     assert cli.main(["init", "prestashop:9.1.5", "ma-boutique", "--demo"]) == 0
     assert posted[0] == ("/sites/init", {"platform": "prestashop", "version": "9.1.5",
                                          "name": "ma-boutique", "demo": True})
-    target = tmp_path / "site-ma-boutique"
+    target = tmp_path / "ma-boutique"
     config = project.load_config(str(target))
     assert config["stage"] == "building" and config["site_id"] == 7
     assert (target / "index.php").is_file()
@@ -802,7 +802,7 @@ def test_init_wordpress(tmp_path, monkeypatch, capsys, platform_in_response):
     assert cli.main(["init", "wordpress:6.8.3", "mon-site"]) == 0
     assert posted[0] == ("/sites/init", {"platform": "wordpress", "version": "6.8.3",
                                          "name": "mon-site", "demo": False})
-    target = tmp_path / "site-mon-site"
+    target = tmp_path / "mon-site"
     config = project.load_config(str(target))
     assert config["platform"] == "wordpress" and config["stage"] == "building"
     assert not (target / "wp-config.php").exists()
@@ -846,14 +846,14 @@ def test_pull_enregistre_la_plateforme(tmp_path, monkeypatch):
     wp = {"id": 21, "name": "Blog", "url": "https://blog.fr", "platform": "wordpress"}
     monkeypatch.setattr(cli, "connect", lambda require_token=True: PullApi(wp))
     assert cli.main(["pull", "21"]) == 0
-    assert project.load_config(str(tmp_path / "site-21"))["platform"] == "wordpress"
-    assert "WordPress" in (tmp_path / "site-21" / "CLAUDE.md").read_text()
+    assert project.load_config(str(tmp_path / "blog"))["platform"] == "wordpress"
+    assert "WordPress" in (tmp_path / "blog" / "CLAUDE.md").read_text()
     # Serveur plus ancien, sans la clé : PrestaShop
     ps = {"id": 22, "name": "Boutique", "url": "https://boutique.fr"}
     monkeypatch.setattr(cli, "connect", lambda require_token=True: PullApi(ps))
     assert cli.main(["pull", "22"]) == 0
-    assert project.load_config(str(tmp_path / "site-22"))["platform"] == "prestashop"
-    assert "boutique PrestaShop" in (tmp_path / "site-22" / "CLAUDE.md").read_text()
+    assert project.load_config(str(tmp_path / "boutique"))["platform"] == "prestashop"
+    assert "boutique PrestaShop" in (tmp_path / "boutique" / "CLAUDE.md").read_text()
 
 
 def test_sites_signale_wordpress(monkeypatch, capsys):
@@ -919,3 +919,34 @@ def test_deploy_refuse_site_wordpress_en_construction(wp_site, monkeypatch, caps
 def test_aide_de_init_mentionne_wordpress(capsys):
     assert cli.main(["help", "init"]) == 0
     assert "wordpress:6.8.3" in capsys.readouterr().out
+
+
+def test_dossier_par_defaut_au_nom_du_site():
+    assert cli.site_dirname({"id": 8, "name": "Fête En Folie"}) == "fete-en-folie"
+    assert cli.site_dirname({"id": 1, "name": "La Boutique du Traceur"}) == "la-boutique-du-traceur"
+    assert cli.site_dirname({"id": 3, "name": "  L'Atelier & Co. "}) == "l-atelier-co"
+    assert cli.site_dirname({"id": 4, "name": "日本"}) == "site-4"
+
+
+def test_avancement_sans_terminal_ecrit_une_ligne_par_etape(capsys):
+    from berlioz_cli import progress
+    with progress.spinner("Préparation") as task:
+        task.update("Préparation")
+        task.update("Installation")
+    with progress.bar("Téléchargement du code", total=3) as task:
+        for _ in range(3):
+            task.start_part(10)
+            task.advance(10)
+            task.step()
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\r" not in out
+    assert out.splitlines()[:3] == ["Préparation", "Installation",
+                                    "Téléchargement du code (3 parties)…"]
+    assert "Téléchargement du code : 3 parties, 30 o" in out
+
+
+def test_tailles_et_durees_en_francais():
+    from berlioz_cli import progress
+    assert progress.format_bytes(1536) == "1,5 Ko"
+    assert progress.format_bytes(5 * 1024 * 1024) == "5,0 Mo"
+    assert progress.format_duration(75) == "1 min 15 s"

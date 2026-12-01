@@ -15,15 +15,17 @@ import argparse
 import base64
 import getpass
 import os
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import webbrowser
 
-from berlioz_cli import __version__, api as api_module, consignes, local, project
+from berlioz_cli import __version__, api as api_module, consignes, local, progress, project
 from berlioz_cli.api import Api, ApiError
 from berlioz_cli.project import ProjectError
 
@@ -121,12 +123,15 @@ def _login_with_browser(client: Api, name: str) -> dict:
             "puis autorisez.")
     say(f"Lien à ouvrir si rien ne s'affiche : {url}")
     deadline = time.monotonic() + started["expires_in"]
-    while time.monotonic() < deadline:
-        time.sleep(started["interval"])
-        response = client.post("/device/token",
-                               {"device_code": started["device_code"]})
-        if response.get("status") != "pending":
-            return response
+    with progress.spinner("En attente de votre autorisation dans le navigateur") as task:
+        while time.monotonic() < deadline:
+            time.sleep(started["interval"])
+            response = client.post("/device/token",
+                                   {"device_code": started["device_code"]})
+            if response.get("status") != "pending":
+                task.done("Poste autorisé")
+                return response
+        task.fail("Délai dépassé")
     raise CliError("Délai dépassé sans autorisation. Relancez `berlioz login`.")
 
 
@@ -207,20 +212,23 @@ def resolve_site(client: Api, wanted: str) -> dict:
 
 def wait_for_preprod(client: Api, site_id: int) -> dict:
     """Attend que la préproduction soit prête (création à la demande)"""
-    last_state = None
-    while True:
-        ensured = client.post(f"/sites/{site_id}/preprod")
-        if ensured["state"] != last_state:
-            say(ensured["message"])
-            last_state = ensured["state"]
+    ensured = client.post(f"/sites/{site_id}/preprod")
+    if ensured["state"] == "running":
+        say(ensured["message"])
+        return ensured["preprod"]
+    # Chaque étape annoncée par le serveur est cochée quand la suivante arrive
+    with progress.spinner(ensured["message"]) as task:
+        while not ensured["final"] and ensured["state"] != "running":
+            time.sleep(PREPROD_POLL_SECONDS)
+            ensured = client.post(f"/sites/{site_id}/preprod")
+            task.update(ensured["message"])
         if ensured["state"] == "running":
             return ensured["preprod"]
-        if ensured["final"]:
-            if ensured["state"] == "install_failed":
-                # Le message dit comment reprendre : il est déjà affiché
-                raise CliError("L'installation n'a pas abouti.")
-            raise CliError("La préproduction n'a pas pu être préparée.")
-        time.sleep(PREPROD_POLL_SECONDS)
+        task.fail(ensured["message"])
+    if ensured["state"] == "install_failed":
+        # Le message dit comment reprendre : il est déjà affiché
+        raise CliError("L'installation n'a pas abouti.")
+    raise CliError("La préproduction n'a pas pu être préparée.")
 
 
 def cmd_preprod(args) -> None:
@@ -248,14 +256,39 @@ def building_refusal(config: dict) -> str:
             "encore de site en ligne. La mise en ligne se fera avec `berlioz golive`.")
 
 
-def _download(url: str, dest: str) -> None:
+def _download(url: str, dest: str, task=None) -> None:
+    """Télécharge vers dest ; task (barre d'avancement) suit les octets reçus"""
     with urllib.request.urlopen(url, timeout=300) as response, \
             open(dest, "wb") as out:
+        if task:
+            task.start_part(int(response.headers.get("Content-Length") or 0) or None)
         while True:
-            block = response.read(1024 * 1024)
+            block = response.read(256 * 1024)
             if not block:
                 break
             out.write(block)
+            if task:
+                task.advance(len(block))
+
+
+def _download_parts(label: str, parts: list, destination, extract=None) -> int:
+    """
+    Télécharge les archives une à une derrière une seule barre d'avancement.
+    extract(chemin) traite chaque archive reçue et retourne un nombre de
+    fichiers ; la somme est retournée.
+    """
+    files = 0
+    with progress.bar(label, len(parts)) as task:
+        for part in parts:
+            path = destination(part)
+            try:
+                _download(part["url"], path, task)
+            except OSError as e:
+                raise CliError(f"Téléchargement interrompu : {e}")
+            if extract:
+                files += extract(path)
+            task.step()
+    return files
 
 
 def cmd_pull(args) -> None:
@@ -268,13 +301,26 @@ def cmd_pull(args) -> None:
         _checkout(client, site, target)
 
 
+def site_dirname(site: dict) -> str:
+    """
+    Dossier par défaut d'un site : son nom sans accents, en minuscules, mots
+    séparés par des tirets (« Fête En Folie » -> fete-en-folie). Nom sans
+    lettre ni chiffre : site-<numéro>.
+    """
+    name = unicodedata.normalize("NFKD", str(site.get("name") or ""))
+    name = name.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:60].rstrip("-")
+    return slug or f"site-{site['id']}"
+
+
 def _target_dir(directory, site: dict) -> str:
-    target = os.path.abspath(directory or f"site-{site['id']}")
+    target = os.path.abspath(directory or site_dirname(site))
     if os.path.exists(target) and os.listdir(target):
         raise CliError(
             f"{target} existe déjà et n'est pas vide. La mise à jour d'un "
-            "dossier existant n'est pas encore prise en charge : choisissez "
-            "un nouveau dossier.")
+            "dossier existant n'est pas encore prise en charge : indiquez "
+            "un nouveau dossier en dernier argument (par exemple "
+            f"{os.path.basename(target)}-2).")
     return target
 
 
@@ -285,17 +331,15 @@ def _checkout(client: Api, site: dict, target: str) -> None:
     wait_for_preprod(client, site["id"])
     code = client.get(f"/sites/{site['id']}/code")
     os.makedirs(target, exist_ok=True)
-    files = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for position, part in enumerate(code["parts"], start=1):
-            say(f"Téléchargement du code ({position}/{len(code['parts'])})…")
-            archive = os.path.join(tmp, f"part-{part['number']}.zip")
-            try:
-                _download(part["url"], archive)
-            except OSError as e:
-                raise CliError(f"Téléchargement interrompu : {e}")
-            files += project.safe_extract(archive, target, platform)
+        def extract(archive: str) -> int:
+            count = project.safe_extract(archive, target, platform)
             os.remove(archive)
+            return count
+
+        files = _download_parts(
+            "Téléchargement du code", code["parts"],
+            lambda part: os.path.join(tmp, f"part-{part['number']}.zip"), extract)
 
     project.save_config(target, {
         "api_url": client.api_url, "site_id": site["id"],
@@ -305,9 +349,9 @@ def _checkout(client: Api, site: dict, target: str) -> None:
     })
     consignes.install(target, site["name"], site["url"], building=building,
                       platform=platform)
-    say("Création du dépôt git local…")
-    project.init_repository(
-        target, f"Référence : {site['name']} au {code['snapshot_at'][:10]}")
+    with progress.spinner("Création du dépôt git local"):
+        project.init_repository(
+            target, f"Référence : {site['name']} au {code['snapshot_at'][:10]}")
     if building:
         project.mark_origin(target)
     say(f"{files} fichiers dans {target}\n"
@@ -344,7 +388,7 @@ def cmd_init(args) -> None:
         "demo": args.demo})
     # Serveur plus ancien : la plateforme n'est pas renvoyée, c'est la demandée
     site = {"platform": platform, **created["site"]}
-    target = _target_dir(args.directory, {"id": site["name"]})
+    target = _target_dir(args.directory, site)
     label = PLATFORM_LABELS[platform]
     if _wordpress(site):
         say(f"Site « {site['name']} » "
@@ -382,13 +426,15 @@ def _checkout_local(client: Api, site: dict, target: str, port: int,
                        "hébergée (`berlioz pull` sans --local).")
     site_id = site["id"]
     copy = client.post(f"/sites/{site_id}/copy", {"fresh": fresh})
-    last_message = None
-    while not copy.get("final"):
-        if copy.get("message") != last_message:
-            say(copy["message"])
-            last_message = copy.get("message")
-        time.sleep(COPY_POLL_SECONDS)
-        copy = client.get(f"/sites/{site_id}/copy")
+    if not copy.get("final"):
+        with progress.spinner(copy["message"]) as task:
+            while not copy.get("final"):
+                time.sleep(COPY_POLL_SECONDS)
+                copy = client.get(f"/sites/{site_id}/copy")
+                if not copy.get("final"):
+                    task.update(copy["message"])
+            if copy.get("state") != "ready":
+                task.fail()
     if copy.get("state") != "ready":
         raise CliError(copy.get("message") or "La copie du site n'a pas abouti.")
     if copy.get("storage") == "own":
@@ -402,29 +448,21 @@ def _checkout_local(client: Api, site: dict, target: str, port: int,
     setup = copy["local"]
 
     os.makedirs(target, exist_ok=True)
-    files = 0
     with tempfile.TemporaryDirectory() as tmp:
-        parts = copy["code"]["parts"]
-        for position, part in enumerate(parts, start=1):
-            say(f"Téléchargement du code ({position}/{len(parts)})…")
-            archive = os.path.join(tmp, f"part-{part['number']}.zip")
-            try:
-                _download(part["url"], archive)
-            except OSError as e:
-                raise CliError(f"Téléchargement interrompu : {e}")
-            files += project.safe_extract(archive, target, project.PRESTASHOP,
-                                          keep_protected=True)
+        def extract(archive: str) -> int:
+            count = project.safe_extract(archive, target, project.PRESTASHOP,
+                                         keep_protected=True)
             os.remove(archive)
+            return count
+
+        files = _download_parts(
+            "Téléchargement du code", copy["code"]["parts"],
+            lambda part: os.path.join(tmp, f"part-{part['number']}.zip"), extract)
     dump_dir = os.path.join(local.local_dir(target), local.DUMP_DIR)
     os.makedirs(dump_dir, exist_ok=True)
-    parts = copy["db"]["parts"]
-    for position, part in enumerate(parts, start=1):
-        say(f"Téléchargement de la base ({position}/{len(parts)})…")
-        try:
-            _download(part["url"],
-                      os.path.join(dump_dir, f"part-{int(part['number']):04d}.sql.gz"))
-        except OSError as e:
-            raise CliError(f"Téléchargement interrompu : {e}")
+    _download_parts(
+        "Téléchargement de la base", copy["db"]["parts"],
+        lambda part: os.path.join(dump_dir, f"part-{int(part['number']):04d}.sql.gz"))
 
     settings = local.write_environment(target, site, setup, port)
     local.save_statements(target, setup["statements"])
@@ -439,9 +477,9 @@ def _checkout_local(client: Api, site: dict, target: str, port: int,
     project.save_config(target, config)
     consignes.install(target, site["name"], site["url"], platform=project.PRESTASHOP,
                       local=True)
-    say("Création du dépôt git local…")
-    project.init_repository(
-        target, f"Référence : {site['name']} au {copy['code']['snapshot_at'][:10]}")
+    with progress.spinner("Création du dépôt git local"):
+        project.init_repository(
+            target, f"Référence : {site['name']} au {copy['code']['snapshot_at'][:10]}")
     say(f"{files} fichiers dans {target}")
     if setup.get("php_version") and not setup["php_version"].startswith(settings["php"]):
         warn(f"Le site tourne en PHP {setup['php_version']} ; la boutique "
@@ -462,10 +500,11 @@ def _up(root: str, config: dict) -> None:
         "construit l'image PHP : quelques minutes)…")
     local.compose(root, "up", "-d", "--build")
     if not settings.get("imported"):
-        local.wait_for_database(root, settings["db"])
-        say("Chargement de la base…")
-        local.import_database(root, settings["db"], local.load_statements(root))
-        local.clear_cache(root)
+        with progress.spinner("Démarrage de la base locale") as task:
+            local.wait_for_database(root, settings["db"])
+            task.update("Chargement de la base")
+            local.import_database(root, settings["db"], local.load_statements(root))
+            local.clear_cache(root)
         settings["imported"] = True
         config["local"] = settings
         project.save_config(root, config)
@@ -541,13 +580,15 @@ def cmd_backup(args) -> None:
     backup = client.post(f"/sites/{site_id}/backup")
     if backup.get("started"):
         say(f"Sauvegarde de {name} (code et base) vers votre bucket…")
-    last_message = None
-    while not backup.get("final"):
-        if backup.get("message") != last_message:
-            say(backup["message"])
-            last_message = backup.get("message")
-        time.sleep(COPY_POLL_SECONDS)
-        backup = client.get(f"/sites/{site_id}/backup")
+    if not backup.get("final"):
+        with progress.spinner(backup["message"]) as task:
+            while not backup.get("final"):
+                time.sleep(COPY_POLL_SECONDS)
+                backup = client.get(f"/sites/{site_id}/backup")
+                if not backup.get("final"):
+                    task.update(backup["message"])
+            if backup.get("state") != "complete":
+                task.fail()
     if backup.get("state") != "complete":
         raise CliError(backup.get("message") or "La sauvegarde n'a pas abouti.")
     say(backup["message"])
@@ -1122,15 +1163,18 @@ def cmd_deploy(args) -> None:
 
     deployment = client.post(f"/sites/{site_id}/deploy",
                              {"message": message or ""})["deployment"]
-    say("Déploiement lancé (sauvegarde, écriture, contrôle de santé)…")
     deadline = time.monotonic() + DEPLOY_WAIT_SECONDS
-    while deployment["status"] not in TERMINAL_DEPLOY_STATUSES:
-        if time.monotonic() > deadline:
-            raise CliError("Toujours en cours après 10 minutes. Suivez l'état "
-                           "avec `berlioz status`.")
-        time.sleep(DEPLOY_POLL_SECONDS)
-        deployment = client.get(
-            f"/sites/{site_id}/deployments/{deployment['id']}")["deployment"]
+    with progress.spinner("Déploiement (sauvegarde, écriture, contrôle de santé)") as task:
+        while deployment["status"] not in TERMINAL_DEPLOY_STATUSES:
+            if time.monotonic() > deadline:
+                task.fail("Déploiement toujours en cours")
+                raise CliError("Toujours en cours après 10 minutes. Suivez l'état "
+                               "avec `berlioz status`.")
+            time.sleep(DEPLOY_POLL_SECONDS)
+            deployment = client.get(
+                f"/sites/{site_id}/deployments/{deployment['id']}")["deployment"]
+        if deployment["status"] != "applied":
+            task.fail("Déploiement non appliqué")
 
     if deployment["status"] != "applied":
         raise CliError(
@@ -1194,13 +1238,15 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("name", metavar="nom",
                       help="Nom court : minuscules, chiffres et tirets (mon-site)")
     init.add_argument("directory", nargs="?",
-                      help="Dossier de destination (défaut : site-<nom>)")
+                      help="Dossier de destination (défaut : le nom)")
     init.add_argument("--demo", action="store_true",
                       help="Installer les produits de démonstration (PrestaShop seulement)")
 
     pull = add("pull", cmd_pull, "Télécharger le code d'un site dans un nouveau dossier")
     pull.add_argument("site", help="Numéro, nom ou adresse du site")
-    pull.add_argument("directory", nargs="?", help="Dossier de destination")
+    pull.add_argument("directory", nargs="?",
+                      help="Dossier de destination (défaut : le nom du site en "
+                           "minuscules, avec des tirets)")
     pull.add_argument("--local", action="store_true",
                       help="Préproduction sur ce poste (Docker) : copie du code et "
                            "de la base, données personnelles réécrites sur le "

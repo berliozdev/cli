@@ -20,8 +20,8 @@ Depuis un clone du dépôt : `pipx install .` (ou `pip install .`).
 ```sh
 berlioz login                      # affiche un code et ouvre le navigateur pour autoriser ce poste
 berlioz sites                      # sites accessibles (aussi : berlioz list, berlioz ls)
-berlioz pull ma-boutique           # télécharge le code dans ./site-<numéro>
-cd site-<numéro>
+berlioz pull ma-boutique           # télécharge le code dans ./ma-boutique (nom du site, minuscules et tirets)
+cd ma-boutique
 berlioz watch                      # envoie chaque fichier enregistré sur la préproduction
 berlioz open                       # ouvre la préproduction dans le navigateur
 berlioz open --admin               # ouvre son back-office (PrestaShop) ou son administration (WordPress), déjà connecté
@@ -38,7 +38,7 @@ fichiers locaux.
 
 ```sh
 berlioz pull ma-boutique --local   # copie du code et de la base, boutique dans Docker
-cd site-<numéro>
+cd ma-boutique
 berlioz open                       # http://localhost:8080
 berlioz open --admin               # back-office local, e-mail et mot de passe affichés
 berlioz deploy -m "Nouveau bandeau"   # applique vos fichiers modifiés au site réel
@@ -103,7 +103,7 @@ pas par Berlioz, seulement depuis votre bucket avec vos clés.
 berlioz init prestashop:9.1.5 ma-boutique      # PrestaShop d'origine, catalogue vide
 berlioz init prestashop:9.1.5 ma-boutique --demo   # avec les produits de démonstration
 berlioz init wordpress:6.8.3 mon-site          # WordPress d'origine (pas de --demo)
-cd site-ma-boutique
+cd ma-boutique
 berlioz watch
 berlioz open --admin
 ```

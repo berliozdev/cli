@@ -100,7 +100,7 @@ class CopyApi:
 @pytest.fixture
 def pulled(tmp_path, monkeypatch):
     """Dossier tel que le laisse `berlioz pull --local` sur un poste sans Docker"""
-    def download(url, dest):
+    def download(url, dest, task=None):
         with open(dest, "wb") as fh:
             fh.write(code_zip() if "code" in url else db_dump())
 

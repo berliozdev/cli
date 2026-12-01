@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "berlioz-cli"
-version = "0.9.1"
+version = "0.10.0"
 description = "Développer sur la préproduction d'un site Berlioz Dev (PrestaShop ou WordPress), puis déployer"
 requires-python = ">=3.9"
 license = {text = "MIT"}
