@@ -10,8 +10,10 @@ pilotée depuis VS Code avec Claude Code, utilisable à la main.
 Python 3.9 ou plus et git. Aucune autre dépendance.
 
 ```sh
-pipx install .        # ou : pip install .
+pipx install git+https://github.com/berliozdev/cli
 ```
+
+Depuis un clone du dépôt : `pipx install .` (ou `pip install .`).
 
 ## Parcours
 
@@ -199,3 +201,7 @@ attend son tour.
 ```sh
 python -m pytest tests
 ```
+
+## Licence
+
+MIT, voir [LICENSE](LICENSE).
