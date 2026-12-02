@@ -10,6 +10,8 @@ déployer sur le site réel.
     berlioz push | watch | status | open [--admin] | logs | cache
     berlioz setup claude|codex|cursor|vscode   (assistant de code, tâches de l'éditeur)
     berlioz deploy -m "message"
+    berlioz project [open|close|rebuild] | recipe [run|status] | verify
+                                       (montée de version, refonte)
 """
 import argparse
 import base64
@@ -23,7 +25,7 @@ import time
 import urllib.request
 import webbrowser
 
-from berlioz_cli import __version__, api as api_module, consignes, local, project
+from berlioz_cli import __version__, api as api_module, consignes, local, project, recipe
 from berlioz_cli.api import Api, ApiError
 from berlioz_cli.project import ProjectError
 
@@ -34,6 +36,9 @@ PREPROD_POLL_SECONDS = 10
 DEPLOY_POLL_SECONDS = 3
 DEPLOY_WAIT_SECONDS = 600
 TERMINAL_DEPLOY_STATUSES = ("applied", "failed", "rejected")
+RECIPE_POLL_SECONDS = 5
+STEP_MARKS = {"ok": "ok     ", "failed": "ÉCHEC  ", "skipped": "passée ",
+              "pending": "       ", "running": "…      "}
 # Le serveur n'accepte qu'un envoi à la fois par site : un push lancé pendant
 # que watch envoie attend son tour
 PUSH_BUSY_RETRIES = 15
@@ -1163,6 +1168,186 @@ def cmd_abandon(args) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Chantier, recette, vérifications (montée de version, refonte)
+# ---------------------------------------------------------------------------
+def _hosted_project():
+    root, config, client = open_project()
+    if local.is_local(config):
+        raise CliError("Le chantier et la recette tournent sur la préproduction "
+                       "hébergée ; ce dossier utilise une préproduction locale.")
+    return root, config, client
+
+
+def _project_line(opened: dict) -> str:
+    name = f"« {opened['name']} » " if opened.get("name") else ""
+    return (f"Chantier {name}ouvert jusqu'au {opened['until'][:10]} "
+            f"par {opened.get('user_email') or 'un développeur'}.")
+
+
+def cmd_project(args) -> None:
+    root, config, client = _hosted_project()
+    site_id = config["site_id"]
+    action = args.action or "status"
+    if action == "open":
+        body = {"days": args.days, "name": args.name}
+        opened = client.post(f"/sites/{site_id}/project", body)["project"]
+        say(_project_line(opened))
+        say("La préproduction est gardée et la session reste ouverte sans envoi "
+            "jusqu'à cette date. `berlioz recipe` rejoue la recette, "
+            "`berlioz project rebuild` repart d'une copie fraîche du site.")
+        return
+    if action == "close":
+        client.request("DELETE", f"/sites/{site_id}/project")
+        say("Chantier fermé : la préproduction suit de nouveau le nettoyage ordinaire.")
+        return
+    if action == "rebuild":
+        _rehearse(root, config, client, args)
+        return
+    state = client.get(f"/sites/{site_id}/project")
+    if state["project"]:
+        say(_project_line(state["project"]))
+    else:
+        say(f"Aucun chantier ouvert (`berlioz project open --days N`, "
+            f"{state['max_days']} jours au plus).")
+    if state.get("recipe_run"):
+        _print_run(state["recipe_run"], header=True)
+
+
+def _rehearse(root: str, config: dict, client: Api, args) -> None:
+    """Répétition : préproduction neuve depuis le site réel, fichiers
+    renvoyés, recette rejouée, pages vérifiées"""
+    site_id = config["site_id"]
+    steps = recipe.load_recipe(root)
+    if watch_running(root):
+        raise CliError("Arrêtez `berlioz watch` avant de répéter : il enverrait "
+                       "vers une préproduction en cours de remplacement.")
+    confirm("Détruire la préproduction et la rebâtir depuis une copie fraîche du "
+            "site réel ? (la base de la préproduction actuelle sera perdue, vos "
+            "fichiers locaux ne sont pas touchés)", args.yes)
+    report = client.post(f"/sites/{site_id}/project/rebuild")
+    say("Préproduction détruite, sauvegardes fraîches du site réel demandées." if
+        report.get("destroyed_preprod_id") else
+        "Sauvegardes fraîches du site réel demandées.")
+    # La préproduction détruite peut encore répondre quelques secondes
+    time.sleep(PREPROD_POLL_SECONDS)
+    wait_for_preprod(client, site_id)
+    say("Envoi des fichiers du dossier…")
+    sent, skipped, _ = sync(root, config, client)
+    if not print_report(sent, skipped):
+        raise CliError("Certains fichiers ne sont pas sur la préproduction : "
+                       "répétition arrêtée avant la recette.")
+    run = _follow_run(client, site_id, _start_recipe(client, site_id, steps, 1))
+    if run["status"] != "succeeded":
+        raise CliError("Répétition arrêtée par la recette. Corrigez l'étape puis "
+                       f"`berlioz recipe --from {_failed_index(run)}`.")
+    _verify(root, config, client)
+    say("Répétition réussie : préproduction neuve, fichiers, recette et pages vérifiées.")
+
+
+def _start_recipe(client: Api, site_id: int, steps: list, from_step: int) -> dict:
+    say(f"Recette : {len(steps)} étape(s)"
+        + (f", reprise à l'étape {from_step}" if from_step > 1 else "") + ".")
+    return client.post(f"/sites/{site_id}/recipe/runs",
+                       {"steps": steps, "from_step": from_step})["recipe_run"]
+
+
+def _failed_index(run: dict) -> int:
+    for step in run["steps"]:
+        if step["status"] == "failed":
+            return step["index"]
+    return 1
+
+
+def _print_step(step: dict) -> None:
+    failed = step["status"] == "failed"
+    out = warn if failed else say
+    out(f"{time.strftime('%H:%M:%S')}  {STEP_MARKS.get(step['status'], step['status'])} "
+        f"{step['index']}. {recipe.step_label(step)}")
+    output = (step.get("output") or "").strip()
+    if step["status"] not in ("ok", "failed") or not output:
+        return
+    # Réussite : la dernière ligne suffit ; échec : la fin de la sortie
+    for text in (output.splitlines()[-25:] if failed else output.splitlines()[-1:]):
+        out(f"            {text}")
+
+
+def _print_run(run: dict, header: bool = False) -> None:
+    if header:
+        say(f"Dernière recette ({run['status']}, lancée le "
+            f"{(run.get('created_at') or '')[:16]} par {run.get('user_email') or '?'}) :")
+    for step in run["steps"]:
+        _print_step(step)
+    if run.get("error"):
+        warn(run["error"])
+
+
+def _follow_run(client: Api, site_id: int, run: dict) -> dict:
+    """Affiche chaque étape à son départ et à sa fin, jusqu'au terme"""
+    shown = {}
+    while True:
+        for step in run["steps"]:
+            if step["status"] == "pending" or shown.get(step["index"]) == step["status"]:
+                continue
+            shown[step["index"]] = step["status"]
+            _print_step(step)
+        if run["status"] in ("succeeded", "failed"):
+            if run.get("error"):
+                warn(run["error"])
+            return run
+        time.sleep(RECIPE_POLL_SECONDS)
+        run = client.get(f"/sites/{site_id}/recipe/runs/{run['id']}")["recipe_run"]
+
+
+def cmd_recipe(args) -> None:
+    root, config, client = _hosted_project()
+    site_id = config["site_id"]
+    if (args.action or "run") == "status":
+        run = client.get(f"/sites/{site_id}/project").get("recipe_run")
+        if not run:
+            say("Aucune recette exécutée sur ce site.")
+        elif run["status"] in ("queued", "running"):
+            _follow_run(client, site_id, run)
+        else:
+            _print_run(run, header=True)
+        return
+    # Comme un envoi : seule la préproduction change, pas de confirmation
+    steps = recipe.load_recipe(root)
+    run = _follow_run(client, site_id, _start_recipe(client, site_id, steps, args.from_step))
+    if run["status"] != "succeeded":
+        raise CliError("Recette arrêtée. Corrigez l'étape puis relancez avec "
+                       f"`berlioz recipe --from {_failed_index(run)}`, ou "
+                       "repartez d'une copie fraîche avec `berlioz project rebuild`.")
+    say("Recette terminée, cache vidé.")
+    if not args.no_verify:
+        _verify(root, config, client)
+
+
+def _verify(root: str, config: dict, client: Api) -> None:
+    checks = recipe.load_checks(root)
+    site_id = config["site_id"]
+    preprod = client.get(f"/sites/{site_id}/status").get("preprod") or {}
+    if not preprod.get("url"):
+        raise CliError("La préproduction n'est pas prête : `berlioz preprod`.")
+    access = client.post(f"/sites/{site_id}/open")["url"]
+    results = recipe.run_checks(preprod["url"], access, checks)
+    failures = 0
+    for url, status, problems in results:
+        if problems:
+            failures += 1
+            warn(f"  ÉCHEC   {url} — {', '.join(problems)}")
+        else:
+            say(f"  ok      {url} ({status})")
+    if failures:
+        raise CliError(f"{failures} page(s) sur {len(results)} en échec.")
+    say(f"{len(results)} page(s) vérifiée(s).")
+
+
+def cmd_verify(args) -> None:
+    root, config, client = _hosted_project()
+    _verify(root, config, client)
+
+
+# ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="berlioz",
@@ -1250,6 +1435,30 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("assistants", nargs="*", metavar="outil",
                        help="claude, codex, cursor, vscode — plusieurs possibles ; aucun : les lister")
 
+    project_cmd = add("project", cmd_project,
+                      "Chantier (montée de version, refonte) : garder la préproduction, "
+                      "la rebâtir depuis le site réel")
+    project_cmd.add_argument("action", nargs="?", choices=("open", "close", "rebuild", "status"),
+                             help="open (ou prolonger), close, rebuild (préproduction "
+                                  "neuve + fichiers + recette + vérifications) ; sans "
+                                  "action : l'état")
+    project_cmd.add_argument("--days", type=int,
+                             help="Avec open : durée depuis maintenant (30 par défaut)")
+    project_cmd.add_argument("--name", help="Avec open : libellé du chantier")
+    project_cmd.add_argument("--yes", action="store_true",
+                             help="Avec rebuild : ne pas demander confirmation")
+    recipe_cmd = add("recipe", cmd_recipe,
+                     "Exécuter la recette (.berlioz/recipe.json : cœur, modules, "
+                     "scripts PHP et SQL) sur la base de la préproduction")
+    recipe_cmd.add_argument("action", nargs="?", choices=("run", "status"),
+                            help="run (défaut) ou status de la dernière exécution")
+    recipe_cmd.add_argument("--from", dest="from_step", type=int, default=1, metavar="N",
+                            help="Reprendre à l'étape N")
+    recipe_cmd.add_argument("--no-verify", action="store_true",
+                            help="Ne pas contrôler les pages après la recette")
+    add("verify", cmd_verify,
+        "Contrôler les pages de .berlioz/checks.json sur la préproduction")
+
     deploy = add("deploy", cmd_deploy, "Appliquer les modifications au site réel")
     deploy.add_argument("-m", "--message", help="Titre du déploiement (historique du site)")
     deploy.add_argument("--yes", action="store_true", help="Ne pas demander confirmation")
@@ -1277,7 +1486,7 @@ def main(argv=None) -> int:
     try:
         args.handler(args)
         return 0
-    except (CliError, ProjectError) as e:
+    except (CliError, ProjectError, recipe.RecipeError) as e:
         warn(str(e))
     except ApiError as e:
         warn(e.message)
