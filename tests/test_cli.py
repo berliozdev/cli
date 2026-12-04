@@ -504,6 +504,100 @@ def test_setup_vscode_ne_reecrit_pas_un_fichier_commente(site, monkeypatch, caps
     assert "commentaires" in capsys.readouterr().err
 
 
+def test_setup_claude_full_pose_skills_hook_et_autorisations(site, monkeypatch, capsys):
+    import json
+    from berlioz_cli import consignes
+    monkeypatch.chdir(site)
+    # Sans l'option : les consignes seules
+    assert cli.main(["setup", "claude"]) == 0
+    assert not (site / ".claude/skills").exists()
+    (site / ".claude/settings.json").write_text(json.dumps({
+        "hooks": {"PostToolUse": [{"matcher": "Write", "hooks": [
+            {"type": "command", "command": "npm run lint"}]}]}}))
+
+    assert cli.main(["setup", "claude", "--full"]) == 0
+    for name in ("berlioz-check", "berlioz-debug", "berlioz-review"):
+        skill = (site / ".claude/skills" / name / "SKILL.md").read_text()
+        assert skill.startswith(f"---\nname: {name}\ndescription: ")
+    review = (site / ".claude/skills/berlioz-review/SKILL.md").read_text()
+    assert "git diff refs/berlioz/base" in review and "pSQL()" in review
+    settings = json.loads((site / ".claude/settings.json").read_text())
+    permissions = settings["permissions"]
+    assert "Bash(playwright-cli:*)" in permissions["allow"]
+    assert "Bash(berlioz push:*)" in permissions["allow"]
+    assert permissions["ask"] == ["Bash(berlioz deploy:*)", "Bash(berlioz abandon:*)"]
+    assert "Read(./config/settings.inc.php)" in permissions["deny"]
+    assert "Read(./.berlioz/**)" in permissions["deny"]
+    # Le hook du développeur reste, le nôtre s'ajoute
+    commands = [h["command"] for entry in settings["hooks"]["PostToolUse"]
+                for h in entry["hooks"]]
+    assert commands == ["npm run lint", consignes.PHP_LINT_HOOK]
+
+    # Relancée : rien en double ; jamais envoyé ni vu par git
+    assert cli.main(["setup", "claude", "--full"]) == 0
+    assert json.loads((site / ".claude/settings.json").read_text()) == settings
+    assert manifest_of(site)[0] == {}
+    assert ".claude" not in project.git(str(site), "status", "--porcelain")
+
+
+def test_setup_full_nest_pas_mis_en_avant(capsys):
+    parser = cli.build_parser()
+    for argv in (["--help"], ["setup", "--help"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(argv)
+        out = capsys.readouterr().out
+        assert "--full" not in out and "hook" not in out and "SUPPRESS" not in out
+
+
+def test_setup_full_ne_change_rien_pour_les_autres_outils(site, monkeypatch):
+    monkeypatch.chdir(site)
+    assert cli.main(["setup", "codex", "--full"]) == 0
+    assert (site / "AGENTS.md").exists() and not (site / ".claude").exists()
+
+
+def test_setup_full_dune_boutique_en_construction(building):
+    from berlioz_cli import consignes
+    skills = consignes.full_skills(building=True)
+    # Pas de déploiement à préparer, et la référence est l'installation d'origine
+    assert sorted(skills) == ["berlioz-check", "berlioz-debug"]
+    assert "refs/berlioz/origine" in skills["berlioz-debug"]
+    assert "refs/berlioz/base" not in skills["berlioz-debug"]
+
+
+def test_setup_full_en_local_sans_envoi():
+    from berlioz_cli import consignes
+    skills = consignes.full_skills(local=True)
+    assert all("berlioz push" not in text for text in skills.values())
+    assert "boutique locale" in skills["berlioz-check"]
+
+
+def test_hook_php_lint_signale_une_erreur_de_syntaxe(site, monkeypatch, capsys):
+    import io
+    import json
+    import shutil
+    from berlioz_cli import consignes
+    if not shutil.which("php"):
+        pytest.skip("PHP absent de ce poste")
+    write(site, "modules/demo/demo.php", "<?php echo 'ok';")
+    write(site, "modules/demo/casse.php", "<?php function ( {")
+    payload = lambda path: {"tool_name": "Write", "tool_input": {"file_path": str(site / path)}}
+    assert consignes.php_lint(payload("modules/demo/demo.php")) is None
+    # Ni un gabarit ni un fichier supprimé entre-temps ne sont contrôlés
+    assert consignes.php_lint(payload("themes/classic/header.tpl")) is None
+    assert consignes.php_lint(payload("modules/demo/absent.php")) is None
+    assert consignes.php_lint({}) is None
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload("modules/demo/casse.php"))))
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["hook", "php-lint"])
+    # Code 2 : Claude Code renvoie le message à l'assistant
+    assert stopped.value.code == 2
+    assert "casse.php" in capsys.readouterr().err
+    # Entrée illisible : le hook ne gêne jamais le travail
+    monkeypatch.setattr(sys, "stdin", io.StringIO("pas du json"))
+    assert cli.main(["hook", "php-lint"]) == 0
+
+
 def test_second_watch_ne_fait_rien_et_ne_signale_pas_derreur(site, monkeypatch, capsys):
     monkeypatch.setattr(cli, "open_project", lambda: (str(site), {"site_id": 10}, None))
     first = cli.acquire_watch_lock(str(site))
@@ -743,6 +837,20 @@ def test_ancien_claude_md_prestashop_remplace_par_les_consignes_wordpress(wp_sit
     text = (wp_site / "CLAUDE.md").read_text()
     assert "ancien" not in text and text.count(consignes.BLOCK_BEGIN) == 1
     _sans_vocabulaire_prestashop(text)
+
+
+def test_setup_full_wordpress(wp_site, monkeypatch):
+    import json
+    monkeypatch.chdir(wp_site)
+    assert cli.main(["setup", "claude", "--full"]) == 0
+    for name in ("berlioz-check", "berlioz-debug", "berlioz-review"):
+        _sans_vocabulaire_prestashop(
+            (wp_site / ".claude/skills" / name / "SKILL.md").read_text())
+    review = (wp_site / ".claude/skills/berlioz-review/SKILL.md").read_text()
+    assert "$wpdb->prepare()" in review and "wp_verify_nonce()" in review
+    settings = json.loads((wp_site / ".claude/settings.json").read_text())
+    assert "Read(./wp-config.php)" in settings["permissions"]["deny"]
+    assert manifest_of(wp_site)[0] == {}
 
 
 def test_setup_wordpress_codex_cursor_vscode(wp_site, monkeypatch):

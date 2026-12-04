@@ -14,6 +14,7 @@ déployer sur le site réel.
 import argparse
 import base64
 import getpass
+import json
 import os
 import re
 import socket
@@ -1109,10 +1110,28 @@ def cmd_setup(args) -> None:
                                       config["site_url"], assistant,
                                       building=_building(config),
                                       platform=_platform(config),
-                                      local=local.is_local(config)):
+                                      local=local.is_local(config),
+                                      full=args.full):
             say(f"  {line}")
     say("Ces fichiers sont lus à l'ouverture du dossier : rouvrez-le dans "
         "l'outil concerné s'il est déjà ouvert.")
+
+
+def cmd_hook(args) -> None:
+    """
+    Appelée par Claude Code, pas à la main : les réglages posés par
+    `berlioz setup claude --full` la branchent après chaque fichier écrit.
+    Le code de sortie 2 renvoie le message à l'assistant.
+    """
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return
+    error = consignes.php_lint(payload)
+    if error:
+        warn(f"Erreur de syntaxe PHP (`php -l`, PHP de ce poste) — corrige-la "
+             f"avant de continuer :\n{error}")
+        sys.exit(2)
 
 
 # ---------------------------------------------------------------------------
@@ -1295,6 +1314,12 @@ def build_parser() -> argparse.ArgumentParser:
                 "(claude, codex, cursor, vscode)")
     setup.add_argument("assistants", nargs="*", metavar="outil",
                        help="claude, codex, cursor, vscode — plusieurs possibles ; aucun : les lister")
+    # Pas mise en avant : absente de l'aide et du README
+    setup.add_argument("--full", action="store_true", help=argparse.SUPPRESS)
+    # Sans texte d'aide : `berlioz help` ne la liste pas
+    hook = commands.add_parser("hook")
+    hook.set_defaults(handler=cmd_hook)
+    hook.add_argument("name", choices=("php-lint",))
 
     deploy = add("deploy", cmd_deploy, "Appliquer les modifications au site réel")
     deploy.add_argument("-m", "--message", help="Titre du déploiement (historique du site)")
