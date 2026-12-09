@@ -317,22 +317,87 @@ def file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+def base_sha256_many(root: str, paths: list) -> dict:
+    """
+    Empreinte SHA256 de chaque fichier dans la référence, None s'il n'y est
+    pas. Un seul processus git pour tout le lot.
+    """
+    if not paths:
+        return {}
+    done = subprocess.run(
+        ["git", "cat-file", "--batch"], cwd=root, capture_output=True,
+        input="".join(f"{BASE_REF}:{path}\n" for path in paths).encode("utf-8"))
+    if done.returncode != 0:
+        raise ProjectError(done.stderr.decode("utf-8", "replace").strip()
+                           or "lecture de la référence impossible")
+    result, data, cursor = {}, done.stdout, 0
+    for path in paths:
+        end = data.index(b"\n", cursor)
+        header = data[cursor:end].decode("utf-8", "replace")
+        cursor = end + 1
+        fields = header.rsplit(" ", 2)
+        if len(fields) == 3 and fields[1] == "blob":
+            size = int(fields[2])
+            result[path] = hashlib.sha256(data[cursor:cursor + size]).hexdigest()
+            cursor += size + 1
+        else:
+            # « <objet> missing » : absent de la référence (fichier ajouté)
+            result[path] = None
+    return result
+
+
+def base_files(root: str, folder: str) -> list:
+    """Fichiers de la référence sous un dossier"""
+    raw = git(root, "ls-tree", "-r", "--name-only", "-z", BASE_REF, "--", folder)
+    return [path for path in raw.split("\0") if path]
+
+
+def adopt_into_base(root: str, paths: list, message: str) -> None:
+    """
+    Fait entrer dans la référence l'état actuel de ces fichiers sur le
+    disque (présents : leur contenu ; absents : retirés), sans toucher au
+    reste. Pour un fichier rapatrié de la préproduction ou déployé seul :
+    il n'est plus un écart à envoyer.
+    """
+    if not paths:
+        return
+    index = os.path.join(root, ".git", "berlioz-adopt-index")
+    env = {"GIT_INDEX_FILE": index}
+    try:
+        git(root, "read-tree", base_tree(root), env=env)
+        git(root, "update-index", "--add", "--remove", "-z", "--stdin", env=env,
+            input="".join(f"{path}\0" for path in paths))
+        tree = git(root, "write-tree", env=env).strip()
+    finally:
+        if os.path.exists(index):
+            os.remove(index)
+    if tree != base_tree(root):
+        set_base(root, tree, message)
+
+
 def build_manifest(root: str):
     """
     État voulu de tous les fichiers qui diffèrent de la référence.
 
     Returns:
-        (manifest, skipped, tree) — manifest: [{path, sha256 | None}],
+        (manifest, skipped, tree) — manifest: [{path, sha256 | None,
+        base_sha256 | None}] (base_sha256 : empreinte dans la référence, que
+        le serveur compare à la préproduction avant d'écraser un fichier),
         skipped: [(chemin, raison)] des fichiers qui ne peuvent pas partir
     """
     tree = snapshot_tree(root)
     manifest, skipped = [], []
-    for status, path in changed_paths(root, tree):
+    changed = changed_paths(root, tree)
+    bases = base_sha256_many(
+        root, [path for status, path in changed
+               if status != "A" and SAFE_PATH_RE.match(path)])
+    for status, path in changed:
         if not SAFE_PATH_RE.match(path):
             skipped.append((path, "nom avec espace, accent ou caractère spécial"))
             continue
+        base = bases.get(path)
         if status == "D":
-            manifest.append({"path": path, "sha256": None})
+            manifest.append({"path": path, "sha256": None, "base_sha256": base})
             continue
         full = os.path.join(root, path)
         if os.path.islink(full):
@@ -340,7 +405,8 @@ def build_manifest(root: str):
         elif os.path.getsize(full) > MAX_FILE_BYTES:
             skipped.append((path, f"plus de {MAX_FILE_BYTES // (1024 * 1024)} Mo"))
         else:
-            manifest.append({"path": path, "sha256": file_sha256(full)})
+            manifest.append({"path": path, "sha256": file_sha256(full),
+                             "base_sha256": base})
     return manifest, skipped, tree
 
 

@@ -28,8 +28,8 @@ import unicodedata
 import urllib.request
 import webbrowser
 
-from berlioz_cli import (__version__, api as api_module, consignes, local, progress,
-                         project, recipe)
+from berlioz_cli import (__version__, api as api_module, compat, consignes, local,
+                         progress, project, recipe)
 from berlioz_cli.api import Api, ApiError
 from berlioz_cli.project import ProjectError
 
@@ -801,15 +801,26 @@ def _batches(root: str, paths: list) -> list:
     return batches
 
 
-def sync(root: str, config: dict, client: Api, clear_cache: bool = False):
+DIVERGED_REASON = ("la préproduction en porte une autre version que votre "
+                   "référence (mise à jour du cœur ou d'un module) : "
+                   "`berlioz fetch <chemin>` pour repartir de la sienne, ou "
+                   "`berlioz push --force` pour l'écraser")
+
+
+def sync(root: str, config: dict, client: Api, clear_cache: bool = False,
+         force: bool = False):
     """
     Amène la préproduction à l'état du dossier.
+
+    force : écrire même par-dessus un fichier que la préproduction porte
+    dans une autre version que la référence du dossier.
 
     Returns:
         (report, skipped, tree) — compte rendu cumulé de l'envoi
     """
     site_id = config["site_id"]
     manifest, skipped, tree = project.build_manifest(root)
+    overwritten = []
 
     def drop_refused(errors: list) -> list:
         # Le serveur refuse ces chemins : l'envoi se fait sans eux
@@ -819,7 +830,8 @@ def sync(root: str, config: dict, client: Api, clear_cache: bool = False):
 
     for _ in range(4):
         total = {"written": [], "deleted": [], "reverted": [], "errors": [],
-                 "conflicts": [], "cache_cleared": None, "preprod": None}
+                 "conflicts": [], "cache_cleared": None, "preprod": None,
+                 "overwritten": overwritten}
         plan = client.post(f"/sites/{site_id}/plan", {"manifest": manifest})
         if plan["errors"]:
             manifest = drop_refused(plan["errors"])
@@ -832,7 +844,9 @@ def sync(root: str, config: dict, client: Api, clear_cache: bool = False):
                 "manifest": (manifest if last else
                              [m for m in manifest if m["path"] in batch]),
                 "files": batch, "partial": not last,
-                "clear_cache": clear_cache and last})
+                "clear_cache": clear_cache and last, "accept_diverged": force})
+            overwritten += [p for p in report.get("overwritten") or []
+                            if p not in overwritten]
             if report.get("aborted"):
                 break
             _merge(total, report)
@@ -845,7 +859,9 @@ def sync(root: str, config: dict, client: Api, clear_cache: bool = False):
             return total, skipped, tree
         # Rien n'a été écrit par ce lot : sans les fichiers refusés, ou avec
         # les contenus que le serveur réclame, la passe suivante reprend tout
-        manifest = drop_refused(report["errors"])
+        manifest = drop_refused(report["errors"] + [
+            {"path": d["path"], "error": DIVERGED_REASON}
+            for d in report.get("diverged") or []])
     raise CliError("L'envoi n'a pas abouti après plusieurs essais.")
 
 
@@ -879,6 +895,10 @@ def print_report(report: dict, skipped: list, quiet_if_empty: bool = False) -> b
         warn(f"{stamp}  NON ENVOYÉ  {path} — {reason}")
     for error in report["errors"]:
         warn(f"{stamp}  ERREUR      {error['path']} — {error['error']}")
+    if report.get("overwritten"):
+        warn("Remplacés sur la préproduction par la mise à jour du cœur alors que "
+             "vous les aviez modifiés (votre version n'y est plus) :\n  "
+             + "\n  ".join(report["overwritten"]))
     if report["conflicts"]:
         warn("Modifiés sur le site réel depuis votre téléchargement (le "
              "déploiement serait refusé) :\n  " + "\n  ".join(report["conflicts"]))
@@ -898,7 +918,8 @@ def cmd_push(args) -> None:
     if watch_running(root):
         say("`berlioz watch` tourne déjà sur ce dossier et envoie chaque "
             "fichier enregistré ; ce push confirme seulement l'état.")
-    report, skipped, _ = sync(root, config, client, clear_cache=args.clear_cache)
+    report, skipped, _ = sync(root, config, client, clear_cache=args.clear_cache,
+                              force=getattr(args, "force", False))
     ok = print_report(report, skipped)
     if report["preprod"]:
         say(f"Préproduction : {report['preprod']['url']} (`berlioz open`)")
@@ -1077,14 +1098,24 @@ def cmd_logs(args) -> None:
             say()
         return
     path = f"/sites/{config['site_id']}/logs"
-    after = None
+    source = "php" if args.php else "app" if args.app else "web"
+    after = offset = None
     try:
         while True:
-            lines = client.get(path, lines=args.lines, after=after)["lines"]
+            if source == "web":
+                lines = client.get(path, lines=args.lines, after=after)["lines"]
+                if lines:
+                    after = lines[-1]["ts"]
+            else:
+                # Journal de fichier : on ne relit que la suite (offset)
+                page = client.get(path, source=source, lines=args.lines, offset=offset)
+                if offset is None:
+                    say(f"# {page['file']}" if page.get("file") else (
+                        "# aucune erreur PHP enregistrée pour l'instant"
+                        if source == "php" else "# aucun journal dans var/logs"))
+                lines, offset = page["lines"], page["offset"]
             for entry in lines:
                 say(entry["line"])
-            if lines:
-                after = lines[-1]["ts"]
             if not args.follow:
                 return
             time.sleep(2)
@@ -1143,11 +1174,21 @@ def cmd_hook(args) -> None:
 # ---------------------------------------------------------------------------
 # Déploiement
 # ---------------------------------------------------------------------------
+def _selected(path: str, only: list) -> bool:
+    """Le chemin est-il désigné par --only (fichier exact ou dossier) ?"""
+    return any(path == chosen or path.startswith(chosen + "/") for chosen in only)
+
+
 def cmd_deploy(args) -> None:
     root, config, client = open_project()
     if _building(config):
         raise CliError(building_refusal(config))
     site_id = config["site_id"]
+    only = [p.strip().strip("/") for p in getattr(args, "only", None) or []
+            if p.strip().strip("/")]
+    if only and local.is_local(config):
+        raise CliError("--only ne concerne que la préproduction hébergée : depuis "
+                       "une préproduction locale, tout le dossier est déployé.")
     manifest, skipped, tree = project.build_manifest(root)
     if local.is_local(config):
         # Préproduction locale : le dossier EST ce qui a été essayé
@@ -1164,6 +1205,11 @@ def cmd_deploy(args) -> None:
     else:
         plan = client.post(f"/sites/{site_id}/plan", {"manifest": manifest})
         pending = plan["need"] + plan["deleted"] + plan["reverted"]
+        if only:
+            # Déploiement partiel : seuls les fichiers désignés doivent être
+            # à jour sur la préproduction
+            pending = [p for p in pending if _selected(p, only)]
+            skipped = [(p, why) for p, why in skipped if _selected(p, only)]
         if pending or plan["errors"] or skipped:
             raise CliError(
                 "Le dossier et la préproduction diffèrent : lancez `berlioz push`, "
@@ -1172,6 +1218,11 @@ def cmd_deploy(args) -> None:
         if not session or not session["files"]:
             raise CliError("Rien à déployer : aucun fichier ne diffère du site.")
         files = session["files"]
+    if only:
+        files = [entry for entry in files if _selected(entry["path"], only)]
+        if not files:
+            raise CliError("Aucun fichier modifié ne correspond à : "
+                           + ", ".join(only))
 
     say(f"Déploiement sur {config['site_url']} — {len(files)} fichier(s) :")
     for entry in files:
@@ -1187,7 +1238,7 @@ def cmd_deploy(args) -> None:
         _local_sync(root, config, client, manifest)
 
     deployment = client.post(f"/sites/{site_id}/deploy",
-                             {"message": message or ""})["deployment"]
+                             {"message": message or "", "only": only})["deployment"]
     deadline = time.monotonic() + DEPLOY_WAIT_SECONDS
     with progress.spinner("Déploiement (sauvegarde, écriture, contrôle de santé)") as task:
         while deployment["status"] not in TERMINAL_DEPLOY_STATUSES:
@@ -1209,9 +1260,16 @@ def cmd_deploy(args) -> None:
                if local.is_local(config) else
                "La préproduction est remise dans l'état du site ; vos fichiers "
                "locaux ne sont pas touchés."))
+    label = f"Déploiement {deployment['id']} : {deployment['title'] or ''}".strip()
+    if only:
+        # Seuls ces fichiers sont sur le site réel : eux seuls entrent dans
+        # la référence, le reste demeure un écart à déployer plus tard
+        project.adopt_into_base(root, [entry["path"] for entry in files], label)
+        say(f"Déployé sur {config['site_url']} : {len(files)} fichier(s). Les "
+            "autres modifications restent sur la préproduction (`berlioz status`).")
+        return
     # Le site réel porte maintenant cet état : c'est la nouvelle référence
-    project.set_base(root, tree, f"Déploiement {deployment['id']} : "
-                                 f"{deployment['title'] or ''}".strip())
+    project.set_base(root, tree, label)
     say(f"Déployé sur {config['site_url']}.")
 
 
@@ -1408,7 +1466,318 @@ def _verify(root: str, config: dict, client: Api) -> None:
 
 def cmd_verify(args) -> None:
     root, config, client = _hosted_project()
+    if args.deep or args.baseline:
+        _deep_verify(root, config, client, args.baseline)
     _verify(root, config, client)
+
+
+# ---------------------------------------------------------------------------
+# Montée de version : compatibilité, diagnostic, vérification approfondie
+# ---------------------------------------------------------------------------
+BASELINE_FILE = os.path.join(project.CONFIG_DIR, "verify-baseline.json")
+COMPAT_REPORT = os.path.join(project.CONFIG_DIR, "compat-{version}.json")
+SEVERITY_LABELS = {"bloquant": "BLOQUANT", "a_corriger": "à corriger",
+                   "a_verifier": "à vérifier"}
+FETCH_BATCH = 50
+
+
+def _tool_run(client: Api, site_id: int, step: dict, label: str) -> dict:
+    """Lance une étape d'outillage seule sur la préproduction et renvoie son
+    résultat ({status, output, report})"""
+    run = client.post(f"/sites/{site_id}/recipe/runs",
+                      {"steps": [step], "from_step": 1})["recipe_run"]
+    with progress.spinner(label):
+        while run["status"] not in ("succeeded", "failed"):
+            time.sleep(RECIPE_POLL_SECONDS)
+            run = client.get(f"/sites/{site_id}/recipe/runs/{run['id']}")["recipe_run"]
+    return run["steps"][0]
+
+
+def cmd_diagnose(args) -> None:
+    _, config, client = _hosted_project()
+    step = _tool_run(client, config["site_id"], {"kind": "diagnose"},
+                     "Chargement de chaque module sur la préproduction")
+    say(step.get("output") or "")
+    if step["status"] != "ok":
+        raise CliError("Des modules actifs cassent sur la préproduction. Le détail "
+                       "d'une erreur PHP : `berlioz logs --php`.")
+    say("Tous les modules actifs se chargent.")
+
+
+def failing_urls(report: dict) -> set:
+    """Adresses en échec d'une vérification approfondie, préfixées par leur
+    partie (front, points d'entrée, back-office)"""
+    urls = set()
+    for part in ("front", "endpoints", "backoffice"):
+        for failure in (report.get(part) or {}).get("failures") or []:
+            urls.add(f"{part}:{failure['url']}")
+    return urls
+
+
+def _deep_verify(root: str, config: dict, client: Api, as_baseline: bool) -> None:
+    """Vérification approfondie sur la préproduction. Avec `as_baseline`,
+    ses échecs deviennent la référence (à lancer AVANT la mise à jour) : les
+    passages suivants ne retiennent que les échecs nouveaux."""
+    step = _tool_run(client, config["site_id"], {"kind": "verify"},
+                     "Parcours du front, du back-office et du panier (plusieurs minutes)")
+    say(step.get("output") or "")
+    report = step.get("report") or {}
+    failing = failing_urls(report)
+    path = os.path.join(root, BASELINE_FILE)
+    if as_baseline:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"at": time.strftime("%Y-%m-%d %H:%M"),
+                       "failing": sorted(failing)}, fh, indent=1)
+        say(f"Référence enregistrée ({len(failing)} échec(s) déjà présents avant la "
+            f"mise à jour) : {BASELINE_FILE}.")
+        return
+    known = set()
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            baseline = json.load(fh)
+        known = failing & set(baseline.get("failing") or [])
+        if known:
+            say(f"{len(known)} échec(s) existaient déjà avant la mise à jour "
+                f"(référence du {baseline.get('at')}).")
+    fresh = sorted(failing - known)
+    broken_steps = [s["name"] for s in report.get("cart") or [] if s["ok"] is False]
+    unchecked = (report.get("backoffice") or {}).get("error")
+    if fresh or broken_steps or unchecked or (step["status"] != "ok" and not failing):
+        raise CliError(
+            (f"{len(fresh)} nouvel(s) échec(s) :\n  " + "\n  ".join(fresh[:40]) + "\n"
+             if fresh else "")
+            + (f"Panier : {', '.join(broken_steps)} en échec.\n" if broken_steps else "")
+            + (f"Back-office non vérifié : {unchecked}.\n" if unchecked else "")
+            + "Cause d'une page : `berlioz diagnose`, puis `berlioz logs --php` "
+              "et `berlioz logs --app`.")
+    say("Vérification approfondie : aucun nouvel échec.")
+
+
+def _usage_note(owner: str, usage: dict) -> str:
+    name = owner.split("/", 1)[1] if owner.startswith("modules/") else None
+    if not name:
+        return ""
+    paid = (usage.get("payment") or {}).get(name, 0)
+    shipped = (usage.get("carrier") or {}).get(name, 0)
+    if not paid and not shipped:
+        return ""
+    return (f" — porte {max(paid, shipped)} commande(s) sur 12 mois "
+            f"({'paiement' if paid else 'transport'})")
+
+
+def _is_native(owner: str, native: set) -> bool:
+    return owner.startswith("modules/") and owner.split("/", 1)[1] in native
+
+
+def _print_findings(findings: list, show_all: bool, usage: dict,
+                    native: set = frozenset()) -> None:
+    if not findings:
+        say("Analyse du code : aucune incompatibilité connue trouvée.")
+        return
+    say(f"Analyse du code : {len(findings)} constat(s).")
+    rows = compat.summarize(findings)
+    for row in [r for r in rows if not _is_native(r["owner"], native)] \
+            + [r for r in rows if _is_native(r["owner"], native)]:
+        counts = ", ".join(f"{row[key]} {SEVERITY_LABELS[key]}"
+                           for key in compat.SEVERITIES if row[key])
+        say(f"  {row['owner']:<40} {counts}"
+            + (f" ({row['fixable']} corrigeable(s) par --fix)" if row["fixable"] else "")
+            + _usage_note(row["owner"], usage)
+            + (" — module de PrestaShop : la mise à jour peut le remplacer, à "
+               "relancer après" if _is_native(row["owner"], native) else ""))
+    shown = findings if show_all else [f for f in findings if f.severity == "bloquant"]
+    if shown:
+        say("Détail :" if show_all else "Bloquants :")
+    for finding in shown:
+        out = warn if finding.severity == "bloquant" else say
+        out(f"  {finding.path}:{finding.line}  [{SEVERITY_LABELS[finding.severity]}] "
+            f"{finding.message}")
+        if finding.suggestion:
+            out(f"      → {finding.suggestion}")
+    if not show_all and len(shown) < len(findings):
+        say("Tous les constats : `berlioz upgrade check … --all`, ou le fichier "
+            "de compte rendu ci-dessous.")
+
+
+def _static_check(root: str, version: str, fix: bool):
+    """(constats, modules de PrestaShop, avertissement) de l'analyse du
+    dossier pour `version`. Les modules de PrestaShop sont analysés comme
+    les autres : la mise à jour du cœur ne les remplace pas tous (constat
+    de Fête en Folie : contactform, ps_accounts, ps_edition_basic corrigés
+    à la main), mais leurs constats sont rangés à part."""
+    notice = None
+    source_api = target_api = None
+    try:
+        with progress.spinner(f"Lecture du cœur de PrestaShop {version} "
+                              "(téléchargé une fois, puis gardé)"):
+            target_api = compat.extract_api(compat.core_reference(version))
+        source_api = compat.extract_api(root)
+    except compat.CompatError as e:
+        notice = (f"Cœur de PrestaShop {version} non récupéré ({e}) : seules les "
+                  "incompatibilités connues sont cherchées, pas les méthodes et "
+                  "classes supprimées.")
+    native = compat.native_modules(root)
+    findings = compat.scan(root, target_api, source_api)
+    if fix:
+        fixed = compat.apply_fixes(root, findings)
+        for path, count in fixed:
+            say(f"  corrigé     {path} ({count})")
+        if fixed:
+            say(f"{sum(count for _, count in fixed)} remplacement(s) sûr(s) appliqué(s), "
+                "compatibles avec la version actuelle comme avec la cible : "
+                "`berlioz push` les envoie sur la préproduction.")
+            findings = compat.scan(root, target_api, source_api)
+    return findings, native, notice
+
+
+def cmd_upgrade(args) -> None:
+    root, config, client = open_project()
+    if _wordpress(config):
+        raise CliError("Les montées de version outillées ne concernent pour "
+                       "l'instant que PrestaShop.")
+    site_id = config["site_id"]
+    version = args.version
+    if args.action == "init":
+        if local.is_local(config):
+            raise CliError("Une montée de version se mène sur la préproduction "
+                           "hébergée ; ce dossier utilise une préproduction locale.")
+        opened = client.post(f"/sites/{site_id}/project",
+                             {"days": args.days, "name": f"PrestaShop {version}"})["project"]
+        say(_project_line(opened))
+        path = os.path.join(root, recipe.RECIPE_FILE)
+        if os.path.exists(path):
+            say(f"{recipe.RECIPE_FILE} existe déjà : vérifiez qu'il commence par "
+                f'{{"core": "{version}"}}.')
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"steps": [{"name": f"Cœur en {version}", "core": version}]},
+                          fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+            say(f"Recette créée : {recipe.RECIPE_FILE}.")
+        say("Suite : `berlioz verify --baseline` (échecs déjà présents), "
+            f"`berlioz upgrade check {version} --fix`, `berlioz push`, puis "
+            "`berlioz recipe` qui met le cœur à jour sur la préproduction.")
+        return
+
+    findings, native, notice = _static_check(root, version, args.fix)
+    usage, precheck = {}, None
+    if not args.offline and not local.is_local(config):
+        try:
+            precheck = _tool_run(
+                client, site_id, {"kind": "precheck", "value": version},
+                "Contrôle sur la préproduction (autoupgrade, PHP, usage des modules)")
+            usage = (precheck.get("report") or {}).get("usage") or {}
+        except ApiError as e:
+            warn(f"Contrôle sur la préproduction impossible : {e.message}")
+    if notice:
+        warn(notice)
+    _print_findings(findings, args.all, usage, native)
+    report_path = os.path.join(root, COMPAT_REPORT.format(version=version))
+    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump({"version": version,
+                   "findings": [{**f.as_dict(), "native": _is_native(f.owner, native)}
+                                for f in findings],
+                   "preprod": (precheck or {}).get("report")},
+                  fh, indent=1, ensure_ascii=False)
+    say(f"Compte rendu complet : {COMPAT_REPORT.format(version=version)}")
+    if precheck:
+        say()
+        say(precheck.get("output") or "")
+    blocking = sum(1 for f in findings if f.severity == "bloquant"
+                   and not _is_native(f.owner, native))
+    if blocking or (precheck and precheck["status"] != "ok"):
+        raise CliError(
+            (f"{blocking} constat(s) bloquant(s) dans le code. " if blocking else "")
+            + ("La préproduction ne peut pas être mise à jour en l'état."
+               if precheck and precheck["status"] != "ok" else ""))
+
+
+def _project_paths(root: str, raw: list) -> list:
+    """Chemins donnés depuis le dossier courant -> relatifs à la racine du site"""
+    paths = []
+    for value in raw:
+        rel = os.path.relpath(os.path.abspath(value), root).replace(os.sep, "/")
+        if rel.startswith(".."):
+            raise CliError(f"{value} est hors du dossier du site.")
+        paths.append(rel.rstrip("/"))
+    return paths
+
+
+def cmd_fetch(args) -> None:
+    """Rapatrie des fichiers de la préproduction (mise à jour par une
+    recette : cœur, modules) dans le dossier, et en fait la référence"""
+    root, config, client = _hosted_project()
+    site_id = config["site_id"]
+    wanted = _project_paths(root, args.paths)
+    if "." in wanted or "" in wanted:
+        raise CliError("Désignez des dossiers ou des fichiers précis "
+                       "(modules/colissimo, classes/Tools.php), pas tout le site.")
+    listing = client.post(f"/sites/{site_id}/files/list", {"paths": wanted}, timeout=330)
+    for path in listing["missing"]:
+        warn(f"  absent de la préproduction : {path}")
+    tracked = set(listing["tracked"])
+    remote = {f["path"]: f["sha256"] for f in listing["files"]}
+    bases = project.base_sha256_many(root, sorted(remote))
+    adopted, to_get, kept = [], [], []
+    for path, sha in sorted(remote.items()):
+        if path in tracked:
+            continue  # la préproduction porte déjà la version du développeur
+        full = os.path.join(root, path)
+        current = project.file_sha256(full) if os.path.isfile(full) else None
+        if current == sha:
+            adopted.append(path)
+        elif current is not None and current != bases.get(path) and not args.force:
+            kept.append(path)
+        else:
+            to_get.append(path)
+    # Fichiers de la référence que la préproduction n'a plus (retirés par la
+    # mise à jour) : retirés du dossier s'ils n'y ont pas été modifiés
+    removed = []
+    for folder in (p for p in wanted if os.path.isdir(os.path.join(root, p))):
+        gone = [path for path in project.base_files(root, folder)
+                if path not in remote and path not in tracked]
+        for path, base_sha in project.base_sha256_many(root, gone).items():
+            full = os.path.join(root, path)
+            if not os.path.isfile(full):
+                removed.append(path)
+            elif project.file_sha256(full) == base_sha or args.force:
+                os.remove(full)
+                removed.append(path)
+            else:
+                kept.append(path)
+    skipped = []
+    if to_get:
+        with progress.bar("Rapatriement", len(to_get), unit="fichiers") as task:
+            for start in range(0, len(to_get), FETCH_BATCH):
+                batch = to_get[start:start + FETCH_BATCH]
+                page = client.post(f"/sites/{site_id}/files/read", {"paths": batch},
+                                   timeout=330)
+                skipped += page["skipped"]
+                for path, content in page["files"].items():
+                    if content is None:
+                        continue
+                    full = os.path.join(root, path)
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    with open(full, "wb") as fh:
+                        fh.write(base64.b64decode(content))
+                    adopted.append(path)
+                    task.step()
+    project.adopt_into_base(root, adopted + removed,
+                            "Rapatriement depuis la préproduction")
+    say(f"{len(to_get) - len(skipped)} fichier(s) rapatrié(s), {len(removed)} retiré(s), "
+        f"{len(adopted) - (len(to_get) - len(skipped))} déjà identique(s). Ils font "
+        "maintenant partie de la référence : seules vos modifications à venir "
+        "partiront.")
+    for entry in skipped:
+        warn(f"  non rapatrié : {entry['path']} — {entry['error']}")
+    if tracked:
+        say(f"{len(tracked)} fichier(s) de votre session laissé(s) tels quels "
+            "(la préproduction porte déjà votre version).")
+    if kept:
+        warn("Modifiés dans votre dossier, gardés (`--force` pour les remplacer "
+             "par la version de la préproduction) :\n  " + "\n  ".join(kept[:40]))
 
 
 # ---------------------------------------------------------------------------
@@ -1483,6 +1852,17 @@ def build_parser() -> argparse.ArgumentParser:
     push = add("push", cmd_push, "Envoyer les modifications sur la préproduction")
     push.add_argument("--clear-cache", action="store_true",
                       help="Vider aussi tous les caches du site")
+    push.add_argument("--force", action="store_true",
+                      help="Écraser aussi les fichiers que la préproduction porte "
+                           "dans une autre version que votre référence (après "
+                           "une mise à jour du cœur)")
+    fetch = add("fetch", cmd_fetch,
+                "Rapatrier des fichiers de la préproduction (cœur ou modules mis "
+                "à jour par une recette) pour repartir de leur version")
+    fetch.add_argument("paths", nargs="+", metavar="chemin",
+                       help="Fichiers ou dossiers, ex. modules/colissimo classes/Tools.php")
+    fetch.add_argument("--force", action="store_true",
+                       help="Remplacer aussi les fichiers modifiés dans le dossier")
     add("watch", cmd_watch, "Envoyer chaque fichier dès qu'il est enregistré")
     open_cmd = add("open", cmd_open, "Ouvrir la préproduction dans le navigateur")
     open_cmd.add_argument("--print", action="store_true",
@@ -1490,9 +1870,19 @@ def build_parser() -> argparse.ArgumentParser:
     open_cmd.add_argument("--admin", action="store_true",
                           help="Ouvrir le back-office (PrestaShop) ou "
                                "l'administration (WordPress) de la préproduction")
-    logs = add("logs", cmd_logs, "Journaux du serveur web de la préproduction")
+    logs = add("logs", cmd_logs,
+               "Journaux de la préproduction : serveur web, erreurs PHP (--php), "
+               "journal du site (--app)")
     logs.add_argument("-f", "--follow", action="store_true")
     logs.add_argument("-n", "--lines", type=int, default=100)
+    which = logs.add_mutually_exclusive_group()
+    which.add_argument("--php", action="store_true",
+                       help="Erreurs PHP, fatales comprises")
+    which.add_argument("--app", action="store_true",
+                       help="Journal applicatif du site (var/logs)")
+    add("diagnose", cmd_diagnose,
+        "Charger chaque module sur la préproduction et nommer celui qui casse "
+        "(page blanche, erreur 500, réponse vide)")
     add("cache", cmd_cache, "Vider les caches de la préproduction")
 
     setup = add("setup", cmd_setup,
@@ -1528,12 +1918,37 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Reprendre à l'étape N")
     recipe_cmd.add_argument("--no-verify", action="store_true",
                             help="Ne pas contrôler les pages après la recette")
-    add("verify", cmd_verify,
-        "Contrôler les pages de .berlioz/checks.json sur la préproduction")
+    verify = add("verify", cmd_verify,
+                 "Contrôler les pages de .berlioz/checks.json sur la préproduction")
+    verify.add_argument("--deep", action="store_true",
+                        help="Vérification approfondie d'abord : parcours du front, "
+                             "pages du back-office, points d'entrée des modules, panier")
+    verify.add_argument("--baseline", action="store_true",
+                        help="Vérification approfondie enregistrée comme référence "
+                             "(avant une mise à jour) : les suivantes ne retiennent "
+                             "que les échecs nouveaux")
+    upgrade = add("upgrade", cmd_upgrade,
+                  "Montée de version de PrestaShop : compatibilité du code et de "
+                  "la préproduction (check), mise en place du chantier (init)")
+    upgrade.add_argument("action", choices=("check", "init"))
+    upgrade.add_argument("version", help="Version cible, ex. 9.2.1")
+    upgrade.add_argument("--fix", action="store_true",
+                         help="Avec check : appliquer les remplacements sûrs, "
+                              "compatibles avec la version actuelle et la cible")
+    upgrade.add_argument("--all", action="store_true",
+                         help="Avec check : détailler tous les constats")
+    upgrade.add_argument("--offline", action="store_true",
+                         help="Avec check : analyser le dossier seulement, sans "
+                              "interroger la préproduction")
+    upgrade.add_argument("--days", type=int,
+                         help="Avec init : durée du chantier (30 jours par défaut)")
 
     deploy = add("deploy", cmd_deploy, "Appliquer les modifications au site réel")
     deploy.add_argument("-m", "--message", help="Titre du déploiement (historique du site)")
     deploy.add_argument("--yes", action="store_true", help="Ne pas demander confirmation")
+    deploy.add_argument("--only", nargs="+", metavar="chemin",
+                        help="Ne déployer que ces fichiers ou dossiers ; le reste "
+                             "des modifications reste sur la préproduction")
     abandon = add("abandon", cmd_abandon, "Annuler les modifications sur la préproduction")
     abandon.add_argument("--yes", action="store_true", help="Ne pas demander confirmation")
 

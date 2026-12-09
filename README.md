@@ -181,8 +181,8 @@ déployé comme fichier du site.
 ```
 
 - `core` : mise à jour par autoupgrade, avec les mêmes garde-fous que les
-  mises à jour suivies par Berlioz (arrêt si un module de paiement serait
-  désinstallé) ;
+  mises à jour suivies par Berlioz (aucun module désinstallé) ; vers une
+  autre version majeure, voir plus bas ;
 - `console` : une commande de `bin/console`, sans `php bin/console` ;
 - `php` : script exécuté depuis la racine du site, qui charge lui-même
   `config/config.inc.php` ;
@@ -229,6 +229,66 @@ PrestaShop seulement, préproduction hébergée seulement.
 
 `berlioz watch` et `berlioz push` peuvent tourner en même temps : le second
 attend son tour.
+
+### Montée de version majeure (PrestaShop 8 vers 9)
+
+La mise à jour du cœur prend quelques minutes ; ce qui prend du temps, c'est
+de trouver puis de corriger ce qu'elle casse dans les modules, le thème et
+les overrides. Ces commandes servent à cela.
+
+```sh
+berlioz upgrade init 9.2.1         # ouvre le chantier, crée la recette {"core": "9.2.1"}
+berlioz verify --baseline          # échecs déjà présents AVANT la mise à jour
+berlioz upgrade check 9.2.1        # incompatibilités du code + contrôle de la préproduction
+berlioz upgrade check 9.2.1 --fix  # applique les remplacements sûrs
+berlioz push                       # les correctifs valent pour la 8 : à essayer avant le cœur
+berlioz recipe                     # met le cœur à jour sur la préproduction
+berlioz diagnose                   # quel module casse ?
+berlioz logs --php                 # erreurs PHP, fatales comprises
+berlioz logs --app                 # journal du site (var/logs)
+berlioz verify --deep              # front, back-office, points d'entrée des modules, panier
+```
+
+- **`upgrade check`** lit le dossier, sans rien exécuter : cassures connues
+  du passage en 9 (`Tools::encrypt`, presenters déplacés, `_CAN_LOAD_FILES_`,
+  fichiers PHP appelés en direct sous `modules/`, `meta_keywords`…),
+  méthodes et classes du cœur supprimées entre les deux versions (le cœur
+  cible est téléchargé une fois depuis le dépôt de PrestaShop), signatures
+  des overrides. Sur la préproduction, il ajoute le verdict d'autoupgrade,
+  la plage PHP, et les commandes des 12 derniers mois portées par chaque
+  module : un module « incompatible » sans commande ne pèse rien, celui qui
+  porte les commandes passe en premier. Compte rendu complet dans
+  `.berlioz/compat-<version>.json`. Les remplacements de `--fix` valent pour
+  la version actuelle comme pour la cible.
+- **L'étape `core` vers une autre version majeure** demande un chantier
+  ouvert. Elle passe par l'archive officielle, garde tous les modules en
+  place, et laisse la boutique dans la version cible même si des pages
+  cassent : les corriger est le travail du chantier.
+- **`diagnose`** charge chaque module et nomme celui qui tue la requête, y
+  compris par un `exit` silencieux que ne montre aucun journal.
+- **`verify --deep`** parcourt les liens du front, appelle les points
+  d'entrée PHP des modules cités dans les pages, ouvre chaque page du menu du
+  back-office et ajoute un produit au panier. Une réponse 200 sans contenu
+  est un échec. Avec une référence (`--baseline`), seuls les échecs nouveaux
+  comptent. La suite du tunnel (transporteurs, paiements) et les erreurs
+  JavaScript restent à vérifier dans un navigateur ; les modules de paiement
+  sont désactivés sur une préproduction.
+
+Après la mise à jour du cœur, la préproduction porte des fichiers que le
+dossier ne connaît pas (cœur, modules mis à jour) :
+
+```sh
+berlioz fetch modules/colissimo    # rapatrie leur version, qui devient la référence
+berlioz push --force               # ou : écraser quand même
+berlioz deploy --only themes/montheme/templates   # ne déployer que ces fichiers
+```
+
+Un envoi qui écraserait un fichier que la préproduction porte dans une
+autre version est refusé tant qu'il n'a pas été rapatrié. Tant que la
+préproduction et le site réel ne sont pas dans la même version du cœur,
+`berlioz deploy` n'accepte que des fichiers choisis (`--only`) : ceux qui
+valent aussi pour la version du site. La mise à jour du cœur sur le site
+réel ne se fait pas avec cette commande.
 
 ## Ce qu'il faut savoir
 

@@ -58,15 +58,47 @@ anonymisée), puis sur le site réel quand le développeur le décide.
 | `berlioz open --print` | Lien d'accès à la préproduction (valable 60 s, ouvre 6 h) |
 | `berlioz open --admin --print` | Idem vers le back-office, déjà connecté quand c'est possible ; l'e-mail et le mot de passe du compte de la préproduction sont affichés en secours |
 | `berlioz logs` / `berlioz logs --follow` | Journaux du serveur web de la préproduction |
+| `berlioz logs --php` / `berlioz logs --app` | Erreurs PHP (fatales comprises) / journal du site (`var/logs`) |
+| `berlioz diagnose` | Charge chaque module sur la préproduction et nomme celui qui casse (page blanche, 500, réponse vide) |
 | `berlioz cache` | Vide le cache PrestaShop de la préproduction |
 | `berlioz deploy -m "message"` | Applique les modifications au site réel |
+| `berlioz deploy --only <chemins>` | N'applique que ces fichiers ou dossiers ; le reste demeure sur la préproduction |
 | `berlioz abandon` | Annule tout sur la préproduction (les fichiers locaux restent) |
 | `berlioz project open --days N` | Chantier (montée de version, refonte) : garde la préproduction et la session jusqu'à N jours |
 | `berlioz recipe` / `--from N` | Exécute `.berlioz/recipe.json` (cœur, modules, scripts PHP et SQL) sur la base de la préproduction |
 | `berlioz verify` | Contrôle les pages de `.berlioz/checks.json` sur la préproduction |
+| `berlioz verify --deep` | D'abord un parcours du front, des pages du back-office, des points d'entrée des modules et du panier (plusieurs minutes) |
 | `berlioz project rebuild` | Rebâtit la préproduction depuis le site réel, renvoie les fichiers, rejoue la recette, vérifie |
+| `berlioz upgrade check 9.2.1` / `--fix` | Montée de version : incompatibilités du code avec la version cible, contrôle de la préproduction, modules pesés par les commandes qu'ils portent ; `--fix` applique les remplacements sûrs |
+| `berlioz fetch <chemins>` | Rapatrie des fichiers de la préproduction (cœur ou module mis à jour par la recette) pour repartir de leur version |
 
 `git diff refs/berlioz/base` montre tout ce qui diffère du site réel.
+
+## Montée de version (PrestaShop 8 vers 9)
+
+Ordre de travail, quand le développeur la demande :
+
+1. `berlioz upgrade init 9.2.1` (à sa demande : ouvre un chantier) puis
+   `berlioz verify --baseline` : les échecs déjà présents avant la mise à
+   jour ne compteront pas ensuite.
+2. `berlioz upgrade check 9.2.1 --fix` : corrige ce qui est mécanique, liste
+   le reste dans `.berlioz/compat-9.2.1.json`. Les remplacements proposés
+   valent pour la version actuelle ET la cible : corrige, `berlioz push`,
+   vérifie que le site marche toujours AVANT la mise à jour du cœur.
+3. `berlioz recipe` met le cœur à jour sur la préproduction. Des pages en
+   échec juste après sont attendues.
+4. `berlioz diagnose` (quel module casse), `berlioz logs --php`,
+   `berlioz logs --app`, corrige, `berlioz push`, puis
+   `berlioz verify --deep` jusqu'à « aucun nouvel échec ».
+
+Après l'étape 3, le cœur et certains modules de la préproduction ne sont
+plus ceux de ce dossier (copie du site réel). Un envoi qui écraserait un tel
+fichier est refusé : `berlioz fetch <chemin>` rapatrie sa version, modifie-la
+ensuite. N'utilise `berlioz push --force` et `berlioz fetch --force` que si
+le développeur le demande. Tout ce qui se règle en base s'écrit comme une
+étape de la recette. La mise à jour du site réel n'est pas faite par cette
+commande : ne lance pas `berlioz deploy` sur des corrections propres à la
+version cible (le serveur le refuse sans `--only`).
 
 ## Règles
 
@@ -354,7 +386,10 @@ ALLOWED_COMMANDS = ("status", "push", "watch", "open", "logs", "cache",
                     # Préproduction locale : démarrer et arrêter Docker
                     "up", "down",
                     # Chantier : la recette ne touche que la préproduction
-                    "recipe", "verify")
+                    "recipe", "verify",
+                    # Montée de version : lecture de la préproduction,
+                    # analyse et rapatriement dans le dossier
+                    "diagnose", "upgrade", "fetch")
 # Touchent le site réel ou défont le travail en cours : toujours demandées
 # (project rebuild détruit la base de la préproduction)
 CONFIRMED_COMMANDS = ("deploy", "abandon", "project")
@@ -593,7 +628,7 @@ masque le bogue.
 
 1. Reproduis l'erreur et note l'adresse exacte de la page.
 2. Lis les journaux juste après : `berlioz logs -n 200`. Pendant un essai,
-   `berlioz logs --follow` dans une commande en arrière-plan.
+   `berlioz logs --follow` dans une commande en arrière-plan.{journaux_php}
 3. Côté navigateur (erreur JavaScript, requête en échec), utilise le skill
    `berlioz-check` : `playwright-cli console` et `playwright-cli requests`.
 4. Écarte le cache : `berlioz cache`, puis réessaie.
@@ -678,6 +713,7 @@ def full_skills(platform: str = project.DEFAULT_PLATFORM, building: bool = False
         envoyer = ""
         lien = "C'est l'adresse de la boutique qui tourne sur ce poste."
         envoie = ""
+        journaux_php = ""
     else:
         la_preprod = "la préproduction"
         envoyer = ("- Envoie d'abord tes modifications : `berlioz push` (il le signale "
@@ -685,9 +721,17 @@ def full_skills(platform: str = project.DEFAULT_PLATFORM, building: bool = False
         lien = ("Le lien ne vaut que 60 secondes : génère-le dans la même commande. "
                 "Il\n  ouvre l'accès pour 6 heures.")
         envoie = ", envoie-le (`berlioz push`)"
+        journaux_php = (
+            " Les erreurs PHP\n   (fatales, `error_log(...)`) sont dans "
+            "`berlioz logs --php`."
+            + ("" if wordpress or building else
+               " Le journal du\n   site est dans `berlioz logs --app` ; pour "
+               "une page blanche ou une réponse\n   vide sans aucun message, "
+               "`berlioz diagnose` nomme le module qui casse."))
     base_ref = project.ORIGIN_REF if building else project.BASE_REF
     words = {
         "la_preprod": la_preprod, "envoyer": envoyer, "lien": lien, "envoie": envoie,
+        "journaux_php": journaux_php,
         "admin": "l'administration" if wordpress else "le back-office",
         "install": PLAYWRIGHT_INSTALL, "base_ref": base_ref,
         "de_la_reference": ("de l'installation d'origine" if building
