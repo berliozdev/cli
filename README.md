@@ -150,6 +150,60 @@ Pour un site WordPress :
 - ne partent jamais : `wp-config.php`, `.env`, `wp-content/uploads/`,
   `wp-content/cache/`, `wp-content/upgrade/`, `node_modules/`.
 
+## Montée de version, refonte : chantier et recette
+
+L'envoi de fichiers ne suffit plus quand la base doit changer aussi
+(PrestaShop 8 vers 9, nouveau thème, modules remplacés). Le chantier garde
+la préproduction le temps du travail, la recette décrit ce qui change en
+base, et la répétition prouve que tout se rejoue depuis le site réel.
+
+```sh
+berlioz project open --days 45 --name "Refonte 9.2.1"
+berlioz recipe                     # exécute .berlioz/recipe.json sur la préproduction
+berlioz recipe --from 4            # reprend à l'étape 4 après correction
+berlioz verify                     # contrôle les pages de .berlioz/checks.json
+berlioz project rebuild            # préproduction neuve depuis le site réel + fichiers + recette + vérifications
+berlioz project close
+```
+
+`.berlioz/recipe.json` liste les étapes dans l'ordre ; les scripts sont
+rangés sous `.berlioz/recipe/`. Rien sous `.berlioz/` n'est envoyé ni
+déployé comme fichier du site.
+
+```json
+{"steps": [
+  {"name": "Cœur en 9.2.1",      "core": "9.2.1"},
+  {"name": "Menu principal",     "console": "prestashop:module install ps_mainmenu"},
+  {"name": "Activer le thème",   "php": "recipe/10-theme.php"},
+  {"name": "Ancien menu retiré", "sql": "recipe/20-menu.sql"},
+  {"cache": true}
+]}
+```
+
+- `core` : mise à jour par autoupgrade, avec les mêmes garde-fous que les
+  mises à jour suivies par Berlioz (arrêt si un module de paiement serait
+  désinstallé) ;
+- `console` : une commande de `bin/console`, sans `php bin/console` ;
+- `php` : script exécuté depuis la racine du site, qui charge lui-même
+  `config/config.inc.php` ;
+- `sql` : requêtes, `PREFIX_` remplacé par le préfixe des tables ;
+- `cache` : vidage du cache (fait aussi à la fin de toute recette réussie).
+
+La recette s'arrête à la première étape en échec et affiche sa sortie.
+`.berlioz/checks.json` (facultatif, la page d'accueil sinon) :
+
+```json
+{"pages": [{"url": "/", "contains": "Fête en Folie"},
+           {"url": "/panier?action=show"},
+           {"url": "/page-absente", "status": 404}],
+ "forbidden": ["Warning:"]}
+```
+
+Tant que le chantier est ouvert, la préproduction n'est pas détruite à son
+expiration et la session reste ouverte sans envoi. `rebuild` détruit la
+base de la préproduction : la session survit, les fichiers sont renvoyés.
+PrestaShop seulement, préproduction hébergée seulement.
+
 ## Avec un assistant de code ou sans terminal
 
 `berlioz setup <outil>` configure le dossier pour un assistant de code

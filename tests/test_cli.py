@@ -404,8 +404,11 @@ def test_setup_claude_pose_les_consignes_et_les_autorisations(site):
     assert settings["model"] == "opus" and "Bash(npm run build:*)" in allow
     assert "Bash(berlioz push:*)" in allow and "Bash(berlioz status:*)" in allow
     # Le déploiement demande toujours l'accord, même s'il avait été autorisé
-    assert ask == ["Bash(berlioz deploy:*)", "Bash(berlioz abandon:*)"]
+    # project rebuild détruit la base de la préproduction : demandé aussi
+    assert ask == ["Bash(berlioz deploy:*)", "Bash(berlioz abandon:*)",
+                   "Bash(berlioz project:*)"]
     assert "Bash(berlioz deploy:*)" not in allow
+    assert "Bash(berlioz recipe:*)" in allow and "Bash(berlioz verify:*)" in allow
 
     # Relancée : rien en double, et les notes du développeur sont gardées
     (site / "CLAUDE.md").write_text(text + "\n## Mes notes\nLe thème est dans themes/enfant.\n")
@@ -525,7 +528,8 @@ def test_setup_claude_full_pose_skills_hook_et_autorisations(site, monkeypatch, 
     permissions = settings["permissions"]
     assert "Bash(playwright-cli:*)" in permissions["allow"]
     assert "Bash(berlioz push:*)" in permissions["allow"]
-    assert permissions["ask"] == ["Bash(berlioz deploy:*)", "Bash(berlioz abandon:*)"]
+    assert permissions["ask"] == ["Bash(berlioz deploy:*)", "Bash(berlioz abandon:*)",
+                                  "Bash(berlioz project:*)"]
     assert "Read(./config/settings.inc.php)" in permissions["deny"]
     assert "Read(./.berlioz/**)" in permissions["deny"]
     # Le hook du développeur reste, le nôtre s'ajoute

@@ -61,6 +61,10 @@ anonymisée), puis sur le site réel quand le développeur le décide.
 | `berlioz cache` | Vide le cache PrestaShop de la préproduction |
 | `berlioz deploy -m "message"` | Applique les modifications au site réel |
 | `berlioz abandon` | Annule tout sur la préproduction (les fichiers locaux restent) |
+| `berlioz project open --days N` | Chantier (montée de version, refonte) : garde la préproduction et la session jusqu'à N jours |
+| `berlioz recipe` / `--from N` | Exécute `.berlioz/recipe.json` (cœur, modules, scripts PHP et SQL) sur la base de la préproduction |
+| `berlioz verify` | Contrôle les pages de `.berlioz/checks.json` sur la préproduction |
+| `berlioz project rebuild` | Rebâtit la préproduction depuis le site réel, renvoie les fichiers, rejoue la recette, vérifie |
 
 `git diff refs/berlioz/base` montre tout ce qui diffère du site réel.
 
@@ -82,6 +86,12 @@ anonymisée), puis sur le site réel quand le développeur le décide.
 - Seuls les **fichiers** sont déployés. Une modification faite en base sur la
   préproduction (réglage du back-office, installation de module) n'arrive pas
   sur le site réel : signale-le au développeur quand ton travail en dépend.
+  Pendant un chantier, écris ce changement comme une étape de
+  `.berlioz/recipe.json` plutôt que de le faire à la main : la recette se
+  rejoue sur une préproduction neuve (`berlioz project rebuild`).
+- `berlioz project` (open, close, rebuild) suit la même règle que
+  `deploy` : uniquement à la demande explicite du développeur. `rebuild`
+  détruit la base de la préproduction.
 - Jamais envoyés, inutile de les modifier : `app/config/parameters.php`,
   `config/settings.inc.php`, `.env`, `var/`, `cache/`, `log/`,
   `node_modules/`. Ils sont absents de ce dossier ou ignorés.
@@ -342,9 +352,12 @@ _WORDPRESS_RULES = """
 ALLOWED_COMMANDS = ("status", "push", "watch", "open", "logs", "cache",
                     "preprod", "sites", "list", "ls", "whoami", "help",
                     # Préproduction locale : démarrer et arrêter Docker
-                    "up", "down")
+                    "up", "down",
+                    # Chantier : la recette ne touche que la préproduction
+                    "recipe", "verify")
 # Touchent le site réel ou défont le travail en cours : toujours demandées
-CONFIRMED_COMMANDS = ("deploy", "abandon")
+# (project rebuild détruit la base de la préproduction)
+CONFIRMED_COMMANDS = ("deploy", "abandon", "project")
 
 
 def _rule(command: str) -> str:
