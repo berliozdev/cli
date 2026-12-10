@@ -415,3 +415,20 @@ def test_commandes_au_menu():
     assert parser.parse_args(["push", "--force"]).force
     with pytest.raises(SystemExit):
         parser.parse_args(["logs", "--php", "--app"])
+
+
+def test_suivi_de_recette_survit_a_une_coupure_de_l_api(monkeypatch):
+    from berlioz_cli import cli
+    from berlioz_cli.api import ApiError
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    answers = [ApiError(502, "Erreur 502 de l'API."), ApiError(0, "API injoignable"),
+               {"recipe_run": {"id": 4, "status": "succeeded", "steps": []}}]
+
+    class Client:
+        def get(self, path):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+    run = cli._follow_run(Client(), 8, {"id": 4, "status": "running", "steps": []})
+    assert run["status"] == "succeeded" and answers == []

@@ -1412,6 +1412,20 @@ def _print_run(run: dict, header: bool = False) -> None:
         warn(run["error"])
 
 
+def _poll_run(client: Api, site_id: int, run: dict, attempts: int = 6) -> dict:
+    """État d'une recette. La recette tourne côté plateforme : une coupure
+    passagère de l'API (502 à 504 pendant un déploiement, réseau) ne doit pas
+    faire abandonner le suivi d'une mise à jour de plusieurs minutes."""
+    for attempt in range(attempts):
+        try:
+            return client.get(f"/sites/{site_id}/recipe/runs/{run['id']}")["recipe_run"]
+        except ApiError as e:
+            if e.status not in (0, 502, 503, 504) or attempt == attempts - 1:
+                raise
+            time.sleep(RECIPE_POLL_SECONDS)
+    return run
+
+
 def _follow_run(client: Api, site_id: int, run: dict) -> dict:
     """Affiche chaque étape à son départ et à sa fin, jusqu'au terme"""
     shown = {}
@@ -1426,7 +1440,7 @@ def _follow_run(client: Api, site_id: int, run: dict) -> dict:
                 warn(run["error"])
             return run
         time.sleep(RECIPE_POLL_SECONDS)
-        run = client.get(f"/sites/{site_id}/recipe/runs/{run['id']}")["recipe_run"]
+        run = _poll_run(client, site_id, run)
 
 
 def cmd_recipe(args) -> None:
