@@ -163,6 +163,7 @@ berlioz recipe                     # exécute .berlioz/recipe.json sur la prépr
 berlioz recipe --from 4            # reprend à l'étape 4 après correction
 berlioz verify                     # contrôle les pages de .berlioz/checks.json
 berlioz project rebuild            # préproduction neuve depuis le site réel + fichiers + recette + vérifications
+berlioz project rebuild --reuse    # idem, sur les dernières sauvegardes complètes (site réel injoignable)
 berlioz project close
 ```
 

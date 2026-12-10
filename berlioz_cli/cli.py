@@ -1343,13 +1343,22 @@ def _rehearse(root: str, config: dict, client: Api, args) -> None:
     if watch_running(root):
         raise CliError("Arrêtez `berlioz watch` avant de répéter : il enverrait "
                        "vers une préproduction en cours de remplacement.")
-    confirm("Détruire la préproduction et la rebâtir depuis une copie fraîche du "
-            "site réel ? (la base de la préproduction actuelle sera perdue, vos "
+    reuse = bool(getattr(args, "reuse", False))
+    confirm("Détruire la préproduction et la rebâtir depuis "
+            + ("les dernières sauvegardes complètes du site réel"
+               if reuse else "une copie fraîche du site réel")
+            + " ? (la base de la préproduction actuelle sera perdue, vos "
             "fichiers locaux ne sont pas touchés)", args.yes)
-    report = client.post(f"/sites/{site_id}/project/rebuild")
-    say("Préproduction détruite, sauvegardes fraîches du site réel demandées." if
-        report.get("destroyed_preprod_id") else
-        "Sauvegardes fraîches du site réel demandées.")
+    report = client.post(f"/sites/{site_id}/project/rebuild", {"reuse": reuse})
+    destroyed = "Préproduction détruite, " if report.get("destroyed_preprod_id") else ""
+    if reuse:
+        dates = sorted({(e.get("completed_at") or "")[:10]
+                        for e in (report.get("exports") or {}).values()} - {""})
+        text = destroyed + "reconstruction sur les sauvegardes existantes"
+        say(text[0].upper() + text[1:] + (f" ({', '.join(dates)})." if dates else "."))
+    else:
+        text = destroyed + "sauvegardes fraîches du site réel demandées."
+        say(text[0].upper() + text[1:])
     # La préproduction détruite peut encore répondre quelques secondes
     time.sleep(PREPROD_POLL_SECONDS)
     wait_for_preprod(client, site_id)
@@ -1909,6 +1918,10 @@ def build_parser() -> argparse.ArgumentParser:
     project_cmd.add_argument("--name", help="Avec open : libellé du chantier")
     project_cmd.add_argument("--yes", action="store_true",
                              help="Avec rebuild : ne pas demander confirmation")
+    project_cmd.add_argument("--reuse", action="store_true",
+                             help="Avec rebuild : repartir des dernières sauvegardes "
+                                  "complètes, sans en demander au site réel (site "
+                                  "injoignable depuis la plateforme)")
     recipe_cmd = add("recipe", cmd_recipe,
                      "Exécuter la recette (.berlioz/recipe.json : cœur, modules, "
                      "scripts PHP et SQL) sur la base de la préproduction")
