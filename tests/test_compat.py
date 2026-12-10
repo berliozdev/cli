@@ -694,3 +694,36 @@ def test_appel_deja_garde_par_un_test_a_verifier_seulement(tmp_path):
     # --fix ne touche pas à un appel gardé
     assert compat.apply_fixes(tmp_path, list(findings.values())) == [("modules/dor/dor.php", 1)]
     assert "Tools::encrypt('x')" in (tmp_path / "modules/berliozdev/classes/Sitemap.php").read_text()
+
+
+def test_methode_heritee_supprimee(tmp_path):
+    """$this->l() dans un contrôleur d'administration : la méthode vient de
+    AdminController en 8 et n'existe plus en 9"""
+    origin = {"classes": {
+        "AdminController": {"extends": "Controller", "methods": {},
+                            "protected": {"l": {"static": False, "params": 5,
+                                                "required": 1, "returns": ""}}},
+        "ModuleAdminController": {"extends": "AdminController", "methods": {},
+                                  "protected": {}},
+        "Controller": {"extends": None, "methods": {}, "protected": {}}}, "src": []}
+    target = {"classes": {
+        "AdminController": {"extends": "Controller", "methods": {}, "protected": {}},
+        "ModuleAdminController": {"extends": "AdminController", "methods": {},
+                                  "protected": {}},
+        "Controller": {"extends": None, "methods": {}, "protected": {}}}, "src": []}
+    admin = tmp_path / "modules" / "demo" / "controllers" / "admin"
+    admin.mkdir(parents=True)
+    (admin / "AdminDemo.php").write_text(
+        "<?php\nclass AdminDemoController extends ModuleAdminController\n{\n"
+        "    public function __construct()\n    {\n"
+        "        $this->fields = ['id' => ['title' => $this->l('Id')]];\n"
+        "        parent::__construct();\n    }\n}\n")
+    (admin / "AdminOwn.php").write_text(
+        "<?php\nclass AdminOwnController extends ModuleAdminController\n{\n"
+        "    protected function l($s) { return $s; }\n"
+        "    public function run() { return $this->l('Id'); }\n}\n")
+    found = [f for f in compat.scan(str(tmp_path), target, origin)
+             if f.rule == "api-methode-supprimee"]
+    assert [(f.path, f.line) for f in found] == [
+        ("modules/demo/controllers/admin/AdminDemo.php", 6)]
+    assert "module->l" in found[0].suggestion

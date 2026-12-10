@@ -647,6 +647,49 @@ _QUALIFIED = re.compile(r"(?<![\w\\])\\{0,2}((?:[A-Za-z_]\w*\\{1,2})+[A-Za-z_]\w
 _RESERVED = {"self", "static", "parent"}
 
 
+_OWN_CALL = re.compile(r"(?:\$this->|(?<![\w\\$>])(?:parent|self|static)::)([A-Za-z_]\w*)\s*\(")
+_TRAIT_USE = re.compile(r"^\s+use\s+[\w\\, ]+;", re.M)
+_INHERITED_HINTS = {
+    "l": "Dans un contrôleur de module : $this->module->l('…', '<nom du fichier "
+         "sans .php>') ; ailleurs : $this->trans('…', [], 'Modules.Nom.Admin')",
+    "ajaxDie": "Remplacer par $this->ajaxRender(…) suivi de exit;",
+}
+
+
+def _inherited_calls(text: str, target: _Api, origin: _Api):
+    """(appel, classe parente, méthode de départ) des appels à une méthode
+    héritée du cœur que la version cible n'a plus : $this->l() dans un
+    contrôleur d'administration, par exemple. Une classe qui emploie un trait
+    est laissée de côté : la méthode peut en venir."""
+    classes = parse_classes(text)
+    if not classes:
+        return
+    code = _strip_php(text)
+    starts = [0]
+    for line in code.split("\n")[:-1]:
+        starts.append(starts[-1] + len(line) + 1)
+    for index, cls in enumerate(classes):
+        parent = cls["extends"]
+        if not parent or target.get(parent) is None:
+            continue
+        begin = starts[cls["line"] - 1]
+        end = (starts[classes[index + 1]["line"] - 1]
+               if index + 1 < len(classes) else len(code))
+        if _TRAIT_USE.search(code, begin, end):
+            continue
+        own = {name.lower() for name in cls["methods"]}
+        for match in _OWN_CALL.finditer(code, begin, end):
+            name = match.group(1)
+            if name.lower() in own or name.startswith("__"):
+                continue
+            before, _ = origin.method(parent, name, protected=True)
+            if before is None:
+                continue
+            after, known = target.method(parent, name, protected=True)
+            if after is None and known:
+                yield match, parent, before
+
+
 def _api_findings(rel: str, source: _Source, target: _Api, origin: _Api) -> list:
     found = []
     owner = _owner(rel)
@@ -674,6 +717,14 @@ def _api_findings(rel: str, source: _Source, target: _Api, origin: _Api) -> list
             add("api-methode-supprimee", match,
                 f"{name}() existe dans la version de départ et plus dans la "
                 "version cible : l'appel arrête la page sur une erreur fatale.")
+
+    if not source.is_tpl:
+        for match, parent, before in _inherited_calls(source.text, target, origin):
+            hint = _INHERITED_HINTS.get((before["name"]), "")
+            add("api-methode-supprimee", match,
+                f"{before['name']}() est héritée de {_alias(parent)} dans la "
+                "version de départ et n'existe plus dans la version cible : "
+                "l'appel arrête la page sur une erreur fatale.", hint)
 
     seen = set()
     for match in _CLASS_USE.finditer(source.text):
